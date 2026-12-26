@@ -2,7 +2,7 @@
 use crate::{
     config::{Agent, Config, Limits, Meter, Project},
     store::{Store, bit},
-    text::{bounded, prefix_chars, query_terms, terms, token_count, unsafe_text},
+    text::{bounded, prefix_chars, query_terms, search_form, terms, token_count, unsafe_text},
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -69,7 +69,9 @@ pub(crate) fn load_hit(db: &Connection, project: &str, a: Agent, id: i64) -> Res
 
 fn contains_label(text: &str, label: &str) -> bool {
     if !label.is_ascii() {
-        return text.contains(label);
+        return text.contains(label)
+            || (label.bytes().any(|b| b.is_ascii_alphanumeric())
+                && crate::text::mixed_phrase(text).contains(&crate::text::mixed_phrase(label)));
     }
     let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
     text.match_indices(label).any(|(i, _)| {
@@ -112,8 +114,15 @@ pub(crate) fn candidates(
     limits: Option<&Limits>,
 ) -> Result<Vec<Hit>> {
     let auto = limits.is_some();
-    let text = prefix_chars(text.trim(), 1024);
+    let raw = prefix_chars(text.trim(), 1024);
+    let folded = search_form(raw);
+    let text = folded.as_ref();
     let original = if auto { query_terms(text) } else { terms(text) };
+    let states = if auto {
+        crate::text::status_codes(text)
+    } else {
+        BTreeSet::new()
+    };
     let symbols = crate::text::symbols(text);
     let attribute = crate::text::requested_attribute(text);
     if original.is_empty() {
@@ -144,7 +153,7 @@ pub(crate) fn candidates(
     for (base, others) in &p.aliases {
         let labels = std::iter::once(base)
             .chain(others)
-            .map(|s| s.to_lowercase())
+            .map(|s| search_form(s).to_lowercase())
             .collect::<Vec<_>>();
         let triggers = labels
             .iter()
@@ -279,11 +288,21 @@ pub(crate) fn candidates(
         } else {
             &h.body
         };
+        let folded = search_form(content);
+        let content = folded.as_ref();
         let features = terms(content);
         if auto && !ids.is_empty() && !ids.iter().any(|x| features.contains(*x)) {
             continue;
         }
         let lower = content.to_lowercase();
+        if !crate::text::status_evidence(&lower, &states)
+            || (auto
+                && symbols
+                    .iter()
+                    .any(|s| s.starts_with('@') && !contains_label(&lower, s)))
+        {
+            continue;
+        }
         if auto
             && missing
                 .iter()
@@ -317,7 +336,7 @@ pub(crate) fn candidates(
                 .iter()
                 .all(|term| title.split_whitespace().any(|v| v == term));
         let literal_words = surface.iter().filter(|s| features.contains(**s)).count();
-        let exact_symbols = symbols.intersection(&features).count();
+        let exact_symbols = symbols.iter().filter(|s| contains_label(&lower, s)).count();
         let mut concepts = 0;
         let mut title_match = false;
         let mut bridged = 0;
@@ -341,7 +360,9 @@ pub(crate) fn candidates(
                 title_match = true;
             }
         }
-        let overlap = matched.len();
+        // A verified single-digit status is absent from the lexical terms.
+        let short_status = states.len() == 1 && states.first().is_some_and(|n| n.len() == 1);
+        let overlap = matched.len() + usize::from(short_status && matched.len() >= 2);
         // A single CamelCase word and its subwords count as one topic signal.
         let independent = literal_words + matched.iter().filter(|s| !s.is_ascii()).count();
         if related.is_some() && independent < 2 {
@@ -488,7 +509,8 @@ pub(crate) fn supplement(
     if first.reference.source != "codex" {
         return Ok(None);
     }
-    let text = text.trim_end_matches(['?', '？', '。', '!', '！']);
+    let folded = search_form(text);
+    let text = folded.trim_end_matches(['?', '？', '。', '!', '！']);
     let Some((start, end)) = text.rsplit_once(['，', ',', '；', ';', '?', '？']) else {
         return Ok(None);
     };
@@ -539,7 +561,8 @@ pub(crate) fn supplement(
     if ids.is_empty() || ids.len() > 16 {
         return Ok(None);
     }
-    let before = crate::text::codex_content(&first.body).to_lowercase();
+    let before = search_form(crate::text::codex_content(&first.body)).to_lowercase();
+    let states = crate::text::status_codes(end);
     let novel = query_terms(end)
         .difference(&terms(&before))
         .cloned()
@@ -552,13 +575,16 @@ pub(crate) fn supplement(
         if h.own || h.reference.source != "codex" {
             continue;
         }
-        let content = crate::text::codex_content(&h.body).to_lowercase();
+        let content = search_form(crate::text::codex_content(&h.body)).to_lowercase();
+        if !crate::text::status_evidence(&content, &states) {
+            continue;
+        }
         let direct = novel.intersection(&terms(&content)).count();
         let mut additional = false;
         for (word, alts) in &p.aliases {
             let group = std::iter::once(word)
                 .chain(alts)
-                .map(|s| s.to_lowercase())
+                .map(|s| search_form(s).to_lowercase())
                 .collect::<Vec<_>>();
             let present = |s: &str| group.iter().any(|w| contains_label(s, w));
             if present(&question) && present(&content) && !present(&before) {

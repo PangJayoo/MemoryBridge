@@ -130,6 +130,26 @@ fn cjk(c: char) -> bool {
     matches!(c, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{323af}')
 }
 
+pub(crate) fn has_fullwidth(s: &str) -> bool {
+    s.contains(|c| matches!(c, '\u{3000}' | '\u{ff01}'..='\u{ff5e}'))
+}
+
+/// Fold only full-width ASCII and the ideographic space in retrieval views.
+/// Stored evidence, fact identity and token accounting use the original text.
+pub(crate) fn search_form(s: &str) -> std::borrow::Cow<'_, str> {
+    if !has_fullwidth(s) {
+        return s.into();
+    }
+    s.chars()
+        .map(|c| match c {
+            '\u{ff01}'..='\u{ff5e}' => (c as u32 - 0xfee0) as u8 as char,
+            '\u{3000}' => ' ',
+            _ => c,
+        })
+        .collect::<String>()
+        .into()
+}
+
 /// Index Chinese bigrams beside whole identifiers and their CamelCase components.
 pub fn terms(text: &str) -> BTreeSet<String> {
     let mut output = BTreeSet::new();
@@ -176,7 +196,10 @@ pub fn terms(text: &str) -> BTreeSet<String> {
     output
 }
 pub fn lexical(text: &str) -> String {
-    terms(text).into_iter().collect::<Vec<_>>().join(" ")
+    terms(&search_form(text))
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Codex attaches task citations to registry entries. A citation is not
@@ -203,13 +226,26 @@ pub(crate) fn presentation_key(body: &str) -> String {
     fingerprint(&unquote_inline(codex_content(body)))
 }
 
+/// Han and Latin text may touch. Boundaries between two identifiers or numbers matter.
+pub(crate) fn mixed_phrase(text: &str) -> String {
+    let mut key = String::with_capacity(text.len());
+    let latin = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    for word in text.split_whitespace() {
+        if !key.is_empty()
+            && !(key.ends_with(cjk) && word.starts_with(latin)
+                || key.ends_with(latin) && word.starts_with(cjk))
+        {
+            key.push(' ');
+        }
+        key.push_str(word);
+    }
+    key
+}
+
 pub(crate) fn phrase_key(text: &str) -> String {
     let clean = normalize(text);
-    fingerprint(
-        &clean
-            .trim_end_matches(['？', '?', '!', '！', '。', '.'])
-            .to_lowercase(),
-    )
+    let folded = search_form(&clean);
+    fingerprint(&mixed_phrase(folded.trim_end_matches(['?', '!', '。', '.'])).to_lowercase())
 }
 
 pub(crate) fn quoted_prompts(text: &str) -> BTreeSet<String> {
@@ -233,6 +269,23 @@ pub fn similar(a: &str, b: &str) -> f32 {
     n as f32 / (x.len() + y.len() - n) as f32
 }
 
+/// Strip only standalone courtesies and answer-format requests at sentence boundaries.
+pub(crate) fn question_body(text: &str) -> &str {
+    static INTRO: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"^(?:请问|(?:麻烦|劳驾|请)?(?:帮我|帮忙|给我)?(?:看看|看下|看一下|确认下|确认一下|解释一下|分析一下))\s*[,，:：。]\s*"
+    ).unwrap()
+    });
+    static END: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"[,，。!！?？]\s*(?:请)?(?:(?:简单|简要|简短)(?:地)?(?:说说|说下|说一下|回答|说明|解释一下)|(?:用)?一句话(?:回答|说明|概括)|只说结论|给个简短答案)(?:就好|即可|就行)?[。.!！?？\s]*$"
+    ).unwrap()
+    });
+    let body = INTRO.find(text).map_or(text, |m| &text[m.end()..]);
+    END.find(body)
+        .map_or(body, |m| body[..m.start()].trim_end())
+}
+
 static FILLER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)请问|帮我|给我|之前|上次|以前|怎么|怎样|是什么|是否|一下|为什么|如何|需要|应该|那个|现在|看看|哪个|相关|问题|处理|这个|工作区|项目|可以|还是|哪里|记得|查询|帮忙|详细|分析|目前|一下子|告诉我|\b(the|is|are|when|where|what|how|a|an|and|of|this|please|tell|about|previous|project|does|do|to|my|me|check|you|can|should|why|our|in|for|with|was)\b").unwrap()
 });
@@ -250,7 +303,11 @@ pub fn query_terms(text: &str) -> BTreeSet<String> {
         Regex::new(r"(?ix)
         (?:今天|今日|昨日|昨天|[上本这]个?(?:周|月|季度)|今年|实时|最近一次|当前线上|过去[一二三四五六七八九十0-9]+[天周月]|(?:last|this)\s+(?:week|month)|today)
         .{0,100}(?:多少|几次|均值|平均|p[0-9]{2}|qps|tps|总数|调用量|请求量|实时值|request_?id|how\s+many)
+        |(?:现在|目前|当前|此刻|眼下|这会儿|今天|昨天|昨日|刚才|本周|本月|[本这]个?季度|实时)
+        .{0,90}(?:有多少|还剩多少|(?:多少|几)(?:个|次|项|台|张|条|人|笔|页|份)|实时进度|开着|关着|跑着|运行着|结束了吗|完成了吗|在线吗|排在?第)
+        |谁(?:最早|最初|最开始|当初|当时|负责|参与)?(?:实现|开发|提交|设计|维护|写)(?:了|的|过|$)
         |(?:^|帮我|请|给我|请你|只要|仅需)(?:把.{0,100})?(?:翻译|翻成|译为|(?:改成|转成|转换为)(?:[大小]写|繁体|简体|拼音)|写一首|写首诗)
+        |(?:写|编|创作)一?首[\p{Han}]{0,6}(?:诗|歌|词)
         |(?:谁(?:负责)?(?:维护|开发|编写|写的)|(?:维护人|责任人|负责人|覆盖率|通过率).{0,12}(?:是|叫|谁|多少))
         |(?:不用|无需|不要|不需要).{0,48}(?:只给我|只返回|只保留|仅列出|只列出)
         |^(?:please\s+)?(?:translate|uppercase|lowercase)\b
@@ -297,7 +354,7 @@ pub(crate) fn symbols(text: &str) -> BTreeSet<String> {
                     .windows(2)
                     .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
                 || word.bytes().all(|b| b.is_ascii_digit());
-            signal.then(|| word.to_ascii_lowercase())
+            signal.then(|| s.to_ascii_lowercase())
         })
         .collect()
 }
@@ -314,11 +371,54 @@ pub(crate) fn dotted_names(text: &str) -> BTreeSet<&str> {
         .collect()
 }
 
+/// A short number belongs to its field, not to every mention of the same digit.
+pub(crate) fn status_codes(text: &str) -> BTreeSet<&str> {
+    static CODE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?ix)
+            (?:状态(?:码)?|(?-u:\b)(?:state|status)(?:\s+code)?(?-u:\b))
+            \s*(?:是|为|等于|[:：=]|\bis\b|(?:改|变|设|设置|置|更新|切换)(?:成|为|到)了?)?
+            \s*([0-9]{1,6})(?-u:\b)
+        ",
+        )
+        .unwrap()
+    });
+    CODE.captures_iter(text)
+        .filter_map(|m| m.get(1))
+        .filter(|m| {
+            let after = text[m.end()..].trim_start();
+            !after.starts_with(['秒', '分', '天', '年', '毫'])
+                && !after.starts_with("小时")
+                && !after
+                    .strip_prefix('.')
+                    .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+        })
+        .map(|m| m.as_str())
+        .collect()
+}
+
+/// Enumerations can share one field label, e.g. "maps 1 to pending and 2 to ready".
+pub(crate) fn status_evidence(lower: &str, codes: &BTreeSet<&str>) -> bool {
+    if codes.is_empty() || !codes.is_disjoint(&status_codes(lower)) {
+        return true;
+    }
+    static MAPPED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:^|[\s,，、])([0-9]{1,6})\s*(?:表示|对应|=>|->|means\b|maps\s+to\b|(to\b))")
+            .unwrap()
+    });
+    MAPPED
+        .captures_iter(lower)
+        .any(|m| codes.contains(&m[1]) && (m.get(2).is_none() || lower.contains("maps ")))
+}
+
 /// A negative condition contains the positive word too. Keep the immediate
 /// subject so that a missing file and a present index can coexist in a query.
 pub(crate) fn missing_subjects(text: &str) -> BTreeSet<&str> {
     static ABSENT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"([\p{Han}]{2}|[a-z_][a-z0-9_]{1,62})\s*(?:不存在|缺失|丢失)").unwrap()
+        Regex::new(
+            r"([\p{Han}]{2}|[a-z_][a-z0-9_]{1,62})\s*(?:不存在|缺失|丢失|不在了|找不到|没了)",
+        )
+        .unwrap()
     });
     ABSENT
         .captures_iter(text)
@@ -386,7 +486,7 @@ pub(crate) fn durations(text: &str) -> BTreeSet<u64> {
 pub(crate) fn requested_attribute(text: &str) -> BTreeSet<String> {
     static PROPERTY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r"的\s*([\p{Han}A-Za-z0-9_]{2,40})\s*(?:是什么|是多少|是谁|有哪些|在哪里|在哪儿|叫什么)[？！?。!.\s]*$"
+        r"的\s*([\p{Han}A-Za-z0-9_]{2,40})\s*(?:是什么[\p{Han}]{0,6}|是多少|是谁|有哪些|在哪里|在哪儿|叫什么)[？！?。!.\s]*$"
     ).unwrap()
     });
     if let Some(c) = PROPERTY.captures(text) {
@@ -501,6 +601,88 @@ mod tests {
             BTreeSet::from(["svg".into(), "缩放".into()])
         );
     }
+    #[test]
+    fn width_is_only_a_search_projection() {
+        let note = "相册　Ｐｈｏｔｏ＿ＩＤ＝１２　① ㎜";
+        assert_eq!(search_form(note), "相册 Photo_ID=12 ① ㎜");
+        assert_eq!(lexical(note), lexical("相册 Photo_ID=12"));
+        assert_eq!(
+            phrase_key("相册 ＩＤ，编号是 3？"),
+            phrase_key("相册ID,编号是3?")
+        );
+        assert_ne!(phrase_key("相册 A B"), phrase_key("相册 AB"));
+        assert_ne!(phrase_key("照片 1 2"), phrase_key("照片 12"));
+        assert_ne!(presentation_key(note), presentation_key(&search_form(note)));
+    }
+
+    #[test]
+    fn question_edges_keep_the_subject_and_inner_instructions() {
+        assert_eq!(
+            question_body("请问，照片能同步吗？一句话回答。"),
+            "照片能同步吗"
+        );
+        assert_eq!(question_body("麻烦帮我看看，继续，简单说说就好。"), "继续");
+        for q in [
+            "看看相册",
+            "相册里写着简单说说就好",
+            "导出，一句话回答后要继续上传吗？",
+        ] {
+            assert_eq!(question_body(q), q);
+        }
+    }
+
+    #[test]
+    fn status_values_require_field_evidence() {
+        let codes = status_codes("相册状态码是 7，可以重试吗？");
+        assert_eq!(codes, BTreeSet::from(["7"]));
+        for content in [
+            "状态为7时",
+            "status=7",
+            "状态改成7后",
+            "状态设置为 7",
+            "state 7",
+            "ui maps 1 to idle and 7 to ready",
+        ] {
+            assert!(status_evidence(content, &codes), "{content}");
+        }
+        for content in [
+            "status=17",
+            "7 retries",
+            "state 1.7",
+            "state 7.1",
+            "state=1, 7 items",
+            "endstate=7",
+            "status=7x",
+        ] {
+            assert!(!status_evidence(content, &codes), "{content}");
+        }
+        for prompt in ["状态 7 秒后更新", "状态为 7.2", "版本 7", "status 7ms"] {
+            assert!(status_codes(prompt).is_empty(), "{prompt}");
+        }
+        assert!(status_evidence(
+            "some other topic",
+            &status_codes("相册导出")
+        ));
+    }
+
+    #[test]
+    fn separate_live_requests_and_explicit_properties_from_rules() {
+        for question in [
+            "昨天相册导出了几份？",
+            "目前有多少个相册？",
+            "现在排在第几？",
+            "用相册写首打油诗",
+            "相册工具是谁最初设计的？",
+        ] {
+            assert!(query_terms(question).is_empty(), "{question}");
+        }
+        assert!(!query_terms("相册导出现在默认等待多少秒？").is_empty());
+        assert!(requested_attribute("工具的封面是什么图案？").contains("封面"));
+        for question in ["原图找不到", "原图没了", "原图不在了"] {
+            assert!(missing_subjects(question).contains("原图"));
+        }
+    }
+
     #[test]
     fn blocks_sensitive_or_control_text() {
         for x in [

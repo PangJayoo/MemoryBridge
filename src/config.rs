@@ -66,7 +66,9 @@ impl Source {
         self.targets.as_ref().is_none_or(|x| x.contains(&a))
     }
     pub fn signature(&self) -> String {
-        fingerprint(&serde_json::to_string(self).expect("validated source"))
+        // Include the lexical projection version so existing sources refresh once.
+        let source = serde_json::to_string(self).expect("validated source");
+        fingerprint(&format!("lexical-v2\0{source}"))
     }
 }
 

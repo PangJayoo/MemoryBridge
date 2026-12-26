@@ -352,7 +352,8 @@ fn run_prompt(
     }
     let mut reason = "no_match";
     let mut hits = vec![];
-    if continuing(&r.text) {
+    let question = crate::text::question_body(r.text.trim());
+    if continuing(question) {
         if p.handoff
             && used.is_none()
             && let Some(h) = get_handoff(tx, project, r, session)?
@@ -362,7 +363,7 @@ fn run_prompt(
     } else {
         // Pick whole facts that fit before subtracting visible ones. A repeated request
         // must not keep draining lower-ranked hits on successive turns.
-        let mut ranked = candidates(tx, p, r.agent, &r.text, Some(limits))?;
+        let mut ranked = candidates(tx, p, r.agent, question, Some(limits))?;
         if used.is_some() {
             corrections(tx, r, session, &mut ranked)?;
             ranked.sort_by_key(|h| h.replaces.is_none());
@@ -384,7 +385,7 @@ fn run_prompt(
         if limits.supplement_only
             && limits.results > 1
             && let Some(lead) = ranked.first()
-            && let Some(extra) = crate::search::supplement(tx, p, r.agent, &r.text, lead)?
+            && let Some(extra) = crate::search::supplement(tx, p, r.agent, question, lead)?
         {
             ranked.push(extra);
         }

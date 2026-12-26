@@ -442,6 +442,16 @@ fn classify(
     Ok(("original", None))
 }
 
+fn index_quotes(tx: &Transaction, oid: i64, body: &str) -> Result<()> {
+    for key in crate::text::quoted_prompts(body) {
+        tx.execute(
+            "INSERT OR IGNORE INTO quoted_prompts VALUES(?,?)",
+            params![key, oid],
+        )?;
+    }
+    Ok(())
+}
+
 fn upsert(
     tx: &Transaction,
     project: &str,
@@ -465,7 +475,7 @@ fn upsert(
     };
     let old = tx
         .query_row(
-            "SELECT generation,signature,active,fact,role,parent FROM origins
+            "SELECT generation,signature,active,fact,role,parent,id FROM origins
         WHERE project=? AND source=? AND record=?",
             params![project, s.id, r.key],
             |row| {
@@ -476,14 +486,29 @@ fn upsert(
                     row.get::<_, i64>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, i64>(6)?,
                 ))
             },
         )
         .optional()?;
-    if old
-        .as_ref()
-        .is_some_and(|(_, prior, active, ..)| *active && *prior == sig)
+    if let Some((_, prior, true, _, role, _, oid)) = &old
+        && *prior == sig
     {
+        // Refresh derived terms without advancing revisions or exposure history.
+        if role == "original"
+            && (crate::text::has_fullwidth(&r.body) || crate::text::has_fullwidth(&r.labels))
+        {
+            tx.execute(
+                "UPDATE words SET body=?, labels=? WHERE rowid=?",
+                params![lexical(&r.body), lexical(&r.labels), oid],
+            )?;
+        }
+        if let Some((family, "preference")) = &r.section
+            && !family.is_empty()
+        {
+            tx.execute("DELETE FROM quoted_prompts WHERE origin=?", [oid])?;
+            index_quotes(tx, *oid, &r.body)?;
+        }
         return Ok(());
     }
     let generation = old.as_ref().map_or(1, |r| r.0 + 1);
@@ -499,7 +524,7 @@ fn upsert(
     let digest = presentation_key(&r.body);
     tx.prepare_cached("INSERT OR REPLACE INTO body_keys VALUES(?,?)")?
         .execute(params![id, digest])?;
-    let (role, parent) = if let Some((_, _, _, prior, role, parent)) = &old
+    let (role, parent) = if let Some((_, _, _, prior, role, parent, _)) = &old
         && *prior == id
     {
         (role.as_str(), *parent)
@@ -523,12 +548,7 @@ fn upsert(
             params![oid, family, kind],
         )?;
         if kind == "preference" && !family.is_empty() {
-            for key in crate::text::quoted_prompts(&r.body) {
-                tx.execute(
-                    "INSERT OR IGNORE INTO quoted_prompts VALUES(?,?)",
-                    params![key, oid],
-                )?;
-            }
+            index_quotes(tx, oid, &r.body)?;
         }
     } else if old.is_some() {
         tx.execute("DELETE FROM sections WHERE origin=?", [oid])?;
