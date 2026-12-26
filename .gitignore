@@ -1,0 +1,23 @@
+# Deny new data by default. Keep this checkout limited to source files.
+*
+!/.gitignore
+!/README.md
+!/Cargo.toml
+!/Cargo.lock
+!/src/
+!/src/*.rs
+!/src/schema.sql
+!/scripts/
+!/scripts/build_desktop.py
+!/scripts/desktop.py
+!/scripts/pair.py
+!/macos/
+!/macos/*.swift
+!/adapters/
+!/adapters/*.mjs
+!/adapters/package.json
+!/adapters/cordis.patch.yml
+!/adapters/openclaw.plugin.json
+!/adapters/hermes/
+!/adapters/hermes/__init__.py
+!/adapters/hermes/plugin.yaml

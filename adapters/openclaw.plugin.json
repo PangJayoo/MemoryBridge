@@ -1,0 +1,13 @@
+{
+  "id": "memorybridge",
+  "name": "MemoryBridge",
+  "activation": { "onStartup": true },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "executable": { "type": "string" },
+      "home": { "type": "string" }
+    }
+  }
+}

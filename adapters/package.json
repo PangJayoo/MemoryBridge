@@ -1,0 +1,25 @@
+{
+  "name": "dsh-memorybridge",
+  "version": "0.2.1",
+  "description": "Project-local context for DeepSeek Harness and OpenClaw",
+  "type": "module",
+  "main": "./dsh.mjs",
+  "exports": {
+    ".": "./dsh.mjs",
+    "./package.json": "./package.json",
+    "./openclaw": "./openclaw.mjs"
+  },
+  "files": [
+    "*.mjs",
+    "openclaw.plugin.json",
+    "cordis.patch.yml"
+  ],
+  "openclaw": {
+    "extensions": [
+      "./openclaw.mjs"
+    ]
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
