@@ -1,5 +1,5 @@
 name: memorybridge
-version: "0.2.2"
+version: "0.3.0"
 description: "Add local project memory for direct CLI conversations."
 provides_hooks:
   - pre_llm_call

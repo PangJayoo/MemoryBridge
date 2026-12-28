@@ -1,57 +1,98 @@
-# MemoryBridge
+# MemoryBridge 0.3.0
 
-让多个编程助手在同一台电脑上按项目共享记忆。每个助手继续维护自己的原生记忆。MemoryBridge 读取已授权的变更，在收到相关问题时将少量来源片段放进当前会话。
+多个 Agent 可以共用一个本地检索索引。DSH、Codex、OpenClaw 和 Hermes 继续维护各自的原生记忆。宿主保存或修订记忆后，运行中的服务自动更新索引、词表和来源记录。只有当其他宿主提问并且有足够依据时，才补充相关原文。
 
-- 本地 SQLite 索引和词法检索，无需向量模型或额外的推理服务。
-- 按工作目录、来源和接收端隔离。过滤已经呈现的版本、原生重复和可识别的回流副本。
-- 支持 DSH 与 Codex 桌面接入。macOS 控制面板提供预览、暂停、恢复及解除接入。另含 OpenClaw 和 Hermes 的适配代码。
-- 日常从原来的桌面图标启动。文件变化后自动同步，无需手工调用搜索工具。助手须先将资料保存到原生来源。
+- 本地 SQLite FTS5。无需额外模型、向量服务、网络检索或每项目自建词典。
+- 按当前目录和问题找候选。当前项目优先，通用偏好按相关性使用。明确点名其他项目，或有完整技术标识等强证据时，才考虑其他项目的资料并加上来源提示。
+- 只读原生来源。共享状态、投递记录、索引和可选词典保存在独立目录。
 
-## 在 macOS 构建
+## 先离线预览
 
-需要 Rust 1.89 或更新版本、Xcode 和 Python 3。桌面面板使用 SwiftUI，建议 macOS 14 或更新版本。当前桌面接入主要在 Apple Silicon 上验证。
+需要 Rust 1.89 或更高版本。在仓库根目录构建命令行程序。macOS 桌面接入还需要 Python 3，图形面板需要 Xcode 和 macOS 14 或更高版本。
 
 ```sh
 cargo build --release --locked
-cargo test --locked --lib
-export MEMORYBRIDGE_HOME="$HOME/.memorybridge"
-bridge="$PWD/target/release/memorybridge"
-project_root="$HOME/work/example"
-"$bridge" discover
-"$bridge" init --project example --root "$project_root" --share dsh,codex --dry-run
 ```
 
-把 `project_root` 和项目标识换成自己的。请先在 DSH 与 Codex 中正常使用该目录，让原生记忆来源存在。核对预览列出的路径和读取范围。需要手动指定来源时，追加一个或多个 `--source dsh=/absolute/path`、`--source codex=/absolute/path`。初始化会拒绝覆盖已有配置。
+建议使用新的私有状态目录，保留旧版状态和原来的桌面绑定。0.3 首次打开旧状态会升级到 schema 5，旧程序无法直接打开升级后的数据库。
+
+下面的示例读取 DSH 和 Codex 已保存的原生记忆。命令在程序目录中执行。将 `work` 改为允许发起请求的目录，将 `repo` 改为其中一个实际项目。
 
 ```sh
-"$bridge" init --project example --root "$project_root" --share dsh,codex
-"$bridge" doctor
-"$bridge" sync
-/usr/bin/python3 -IB scripts/desktop.py --home "$MEMORYBRIDGE_HOME" plan
-mkdir -p "$HOME/Applications"
-/usr/bin/python3 -IB scripts/build_desktop.py --home "$MEMORYBRIDGE_HOME" --dest "$HOME/Applications/MemoryBridge.app"
+umask 077
+mb="$PWD/target/release/memorybridge"
+home="$HOME/.memorybridge-library"
+work="$HOME/work"
+repo="$work/example"
+"$mb" --home "$home" init --library --root "$work" --share dsh,codex --dry-run
+"$mb" --home "$home" init --library --root "$work" --share dsh,codex
+"$mb" --home "$home" sync
+"$mb" --home "$home" status
+python3 -IB scripts/desktop.py --home "$home" preview --offline --agent codex --cwd "$repo"
 ```
 
-打开控制面板，核对项目后点“接入桌面版”。控制面板使用本机签名并引用当前源码目录。迁移目录前请先解除接入。关闭面板不影响共享。
+最后一条命令从标准输入读取问题。输入一行文字后，在新行按 Ctrl+D 完成预览。
 
-| 桌面端 | 接入行为 |
+`--dry-run` 只预检来源，不写配置。`init` 拒绝覆盖现有配置。离线预览查询已同步的索引，每次按一个新会话计算，无需服务或桌面插件。它不会扣减会话额度，也不会写入投递记录。索引仅代表最后一次同步的状态。
+
+## 一次配置，自动发现
+
+| 设置 | 作用 |
 |---|---|
-| DSH | 在 `~/.dsh/profiles/desktop/cordis.patch.yml` 中登记独立插件。若当前会话没有热加载，在方便时重新打开应用 |
-| Codex | 向 `~/.codex/hooks.json` 添加 `UserPromptSubmit` 和 `PostCompact`。在 [Codex 钩子审核界面](https://developers.openai.com/codex/hooks/#review-and-trust-hooks) 核对实际命令后再选择信任。共用同一配置目录的 CLI 也会读取钩子 |
+| `init --library` | 建一个共享库。省略 `--share` 时发现四种宿主的默认来源并允许它们作为接收端。实际自动注入还需要相应宿主适配器。 |
+| `--root` | 允许提问的目录树，默认主目录。它不是记忆来源的过滤器。只读取注册的原生记忆目录，不遍历项目源码。 |
+| `--share` | 接收端清单。自动发现时也限定参与发现的宿主。来源自己的 `targets` 可以进一步收窄。 |
+| `--source agent=/path` | 可多次指定，替换默认发现。DSH 可绑定带 `.workspace` 的单目录，或包含多个目录的目录树首层。 |
+| 不加 `--library` | 沿用单项目配置。项目根目录、来源和接收端保持原约束。 |
 
-桌面面板只管理一个已授权给 DSH 和 Codex 的项目。服务通过本机套接字通信，首个合格请求可以唤醒服务。暂停先关闭桌面准入再停止本实例。解除时只清理能够准确识别的桥接条目，保留原生文件和独立索引。
+| 来源 | 共享库读取范围 |
+|---|---|
+| DSH | 发现 `.dsh/memories` 下有合法工作区标记的目录，按原生 ID 更新有效记忆。旧版 `memory-core.db` 仅在可稳定只读时读取有效的非置顶模型记录。活跃的写日志会暂时停用该来源。 |
+| Codex | 从 `memories` 和 `memories_v2` 的任务分组读取作用目录、可复用知识、失败经验和有范围的偏好。全局摘要只取明确的用户偏好条目。读取符合条件的补充笔记。默认不采集运行记录。 |
+| Hermes | 读取原生 `MEMORY.md` 和 `USER.md`，按独立记忆块拆分。 |
+| OpenClaw | 读取默认 workspace 的 `MEMORY.md` 和 `memory` 一级笔记。默认排除按日期归档的日记。 |
 
-## 中文检索
+优先采用宿主的 `DSH_HOME`、`CODEX_HOME`、`HERMES_HOME` 和 `OPENCLAW_STATE_DIR`。其他 profile 可显式指定来源。来源中有 `cwd` 时使用完整路径标识项目，同名不同目录分别处理。只有项目名的笔记在名称有歧义时不会自动升为本项目资料。没有工作区的普通笔记视为全局候选，建议将项目专属事实放在有工作区标记的来源。明确私有、已撤回、生成副本和命中风险过滤的内容不会作为独立证据。遇到不完整或不稳定的来源会暂停该来源。
 
-中文用相邻双字检索，保留英文标识符和数字字段。全角标识符和半角写法可互查。可在本机配置的 `projects[].aliases` 中补充项目术语，例如 `"缩略图": ["thumbnail", "预览小图"]`。同一组词会双向扩展，建议只合并含义明确的表达。原文、事实编号和 token 计量保持原样。
+## 桌面接入与撤回
 
-升级后首次同步会刷新检索索引。用桌面面板的预览框检查短句、自然提问和无关问题。过短的提问或仅靠语义转述的内容仍可能漏召回。压缩后重新判断，历史摘要中保留的改写可能和新片段重叠。
+DSH 和 Codex 可使用用户级桌面接入。先核对配置、来源和范围。以下步骤与上面的离线预览独立。安装会修改这台电脑上的两个宿主配置，不能让两个不同实例同时接管同一组入口。
 
-## 成本与边界
+```sh
+python3 -IB scripts/desktop.py --home "$home" plan
+python3 -IB scripts/desktop.py --home "$home" install
+python3 -IB scripts/desktop.py --home "$home" status
+```
 
-- `limits.auto`、`limits.session` 和 `limits.results` 分别控制单轮新增文本、压缩区间累计新增文本和返回条数。硬上限分别为 256、1024 和 2，建议根据实际效果调低。
-- 默认用 `o200k_base` 本地计量，`utf8_bytes` 可用于保守预算。可选的 `deepseek_v4` 需要用户准备[固定版本的本地分词文件](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/60d8d70770c6776ff598c94bb586a859a38244f1/tokenizer.json)，以 `deepseek-v4.json` 保存到状态目录。为 DSH 设置 `limits.agent_meters.dsh` 后，选择 GPT 的轮次使用 GPT 词表，显式字节预算保持不变。
-- 预览按新会话计算，回滚投递和额度。真实会话还会检查已见版本。旧内容可能随对话历史再次传给模型。服务端计费、消息格式和缓存另计。
-- 只为可信的本机账户与来源启用。状态目录应为 0700，放在工作树和同步盘外。SQLite 内是明文。召回片段会发给所选助手，使用远端模型时会进入远端请求。
-- 用户级钩子会收到宿主事件。本地入口对工作目录和项目授权进行过滤。来源或服务不可用时，宿主继续原有流程。其他工作树和嵌套仓库需单独授权。
-- 词法检索、敏感信息规则和转述识别存在局限。撤回原文不能删除已经进入其他助手历史的副本。请勿上传运行状态、真实记忆、主机配置或本机绑定的应用包。
+如需 macOS 面板，安装后在同一源码目录构建。运行时请保留源码目录、编译好的程序和状态目录。重复使用 `--workspace` 可以添加预览快捷入口，面板也能选择其他目录。这些选项只影响预览。
+
+```sh
+mkdir -p "$HOME/Applications"
+python3 -IB scripts/build_desktop.py --home "$home" --workspace "$repo" --dest "$HOME/Applications/MemoryBridge.app"
+```
+
+在 [Codex 设置](https://developers.openai.com/codex/hooks/#review-and-trust-hooks) 中审核 `UserPromptSubmit` 和 `PostCompact` 的实际命令。DSH 在下次完整启动时加载插件。之后按平时的方式打开应用提问。服务按需启动，文件事件或轮询触发更新。只有原生宿主已经写入记忆后，其他宿主才有机会召回。OpenClaw 与 Hermes 需在对应应用接入 `adapters/` 或 `adapters/hermes/`，此安装器不修改它们的设置。
+
+使用同一入口的 `pause`、`resume`、`remove` 可暂停、恢复或解除绑定。解除保留本地共享索引和原生资料。旧版单项目接入不会因创建新库而自动扩大范围。共享库关闭跨会话交接，避免把不同项目的同名分支接在一起。
+
+## 中文、别名和预算
+
+1. 索引保留中文相邻双字、常见完整短语、原始标识符、驼峰及下划线分词、数字和时间单位。规范化只用于检索，正文保持原样。
+2. 从当前可见原文抽取显式别名、缩写和拼写变体。缩写需独立佐证，歧义映射停用。最多走一跳，来源失效后相关证据同步退出。共现只给当前查询提供辅助证据。
+3. `projects[].retrieval` 支持 `classic`、`lexicon` 和默认的 `adaptive`。确定性匹配优先，口语查询再使用局部词频、条件、否定、枚举、标题和相邻证据。`projects[].aliases` 作用于整库。项目专属词表使用 `projects[].library.workspace_aliases`，键为工作区的规范绝对路径，值与 `aliases` 结构一致。仅在该工作区和同仓子目录检索本项目时扩展，遇到嵌套仓库边界停止。全局偏好和跨项目候选单独查询。
+4. 跨语言查找可额外导入 [CC-CEDICT](https://www.mdbg.net/chinese/dictionary?page=cc-cedict) 本地 ZIP。词典单独获取，程序不附带词库，不下载文件。仅参考当前有效笔记中实际存在的英文词，翻译词不会单独作为事实注入。词库缺失时仍可使用原生模式。
+5. `status` 的 `lexicon` 只显示工作区和词条计数。短语数量不是同义词数量。变化由来源增删改驱动，不依赖手写项目词表。
+
+```sh
+python3 -IB scripts/language.py --home "$home" --input /path/to/cedict.zip
+```
+
+导入器写入独立的 `language.sqlite`，拒绝覆盖已有文件。词库来源与许可见上游 CC-CEDICT 说明。共享库默认优先 144 token 以内的完整证据，单次上限 216，当前会话压缩周期累计 512。第二条只用于同一任务的独立补充。默认按 o200k_base 计量，模型的固定提示、工具定义和原生记忆另计。可配置其他计量方式。无相关内容、上下文已有、重复投递、冲突或超预算时允许返回空结果。相同请求重试可恢复响应，下一轮重新提问不会重复计费。压缩后根据宿主事件重新判断。
+
+可选的 `deepseek_v4` 计量需要将[指定版本的分词文件](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/60d8d70770c6776ff598c94bb586a859a38244f1/tokenizer.json)以 `deepseek-v4.json` 为文件名保存在本机状态目录。
+
+## 隐私与故障边界
+
+SQLite 状态为本机明文。把状态目录设为 0700 并放在仓库和同步盘之外。只连接可信的原生资料。共享库的项目优先级是检索规则，不能替代保密隔离。不同安全边界请使用不同实例或来源范围。离线预览不会调用模型。实际接入后命中的少量原文会进入提问应用的模型上下文，远端模型可能收到这些片段。标记、内容指纹和近似检查能降低回流风险，大幅改写和原生压缩后的重复仍可能漏判。
+
+本地管理可用 `status`、`review --project local`、`accept --project local ID` 和 `forget --project local ID`。审核和撤回作用于共享库，不改原生记忆。对业务有影响的结论仍需核对当前代码、版本和环境。

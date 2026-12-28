@@ -11,6 +11,7 @@ use std::{
 
 use crate::{
     config::{Agent, Project, Source, canonical},
+    library::Namespace,
     text::{fingerprint, labelled_topic, normalize, plain_line, safe_label, unsafe_text},
 };
 const MAX_FILE: u64 = 4 * 1024 * 1024;
@@ -19,6 +20,7 @@ const MAX_FILES: usize = 16384;
 
 #[derive(Clone, Debug)]
 pub struct Record {
+    pub(crate) scope: Namespace,
     pub doc: String,
     pub key: String,
     pub body: String,
@@ -30,6 +32,7 @@ pub struct Record {
 }
 #[derive(Clone, Default)]
 pub struct Snapshot {
+    pub(crate) scope: Namespace,
     pub files: FileCache,
     pub dirty: BTreeSet<String>,
     pub full: bool,
@@ -61,8 +64,9 @@ impl Snapshot {
         let topic = inline
             .or_else(|| topic.filter(|x| safe_label(x)).map(|v| v.to_owned()))
             .or_else(|| crate::text::inferred_topic(&body));
-        let key = fingerprint(key);
+        let key = self.scope.identity(key);
         let r = Record {
+            scope: self.scope.clone(),
             doc: self.current.clone(),
             key: key.clone(),
             body,
@@ -141,6 +145,17 @@ fn stable(root: &Path, path: &Path) -> Result<String> {
     Ok(buf.trim_start_matches('\u{feff}').replace("\r\n", "\n"))
 }
 
+fn source_scope(p: &Project, s: &Source) -> Result<Namespace> {
+    if p.library.is_none() {
+        return Ok(Namespace::default());
+    }
+    if s.agent == Agent::Dsh {
+        let origin = stable(&s.path, &s.path.join(".workspace"))?;
+        return Namespace::workspace(Path::new(origin.trim())).context("invalid workspace marker");
+    }
+    Ok(Namespace::default())
+}
+
 fn manifest(p: &Project, s: &Source) -> Result<Vec<PathBuf>> {
     let root = &s.path;
     ensure!(
@@ -154,7 +169,7 @@ fn manifest(p: &Project, s: &Source) -> Result<Vec<PathBuf>> {
             if workspace.try_exists()? {
                 let named = stable(root, &workspace)?;
                 ensure!(
-                    named.trim() == p.root.to_string_lossy(),
+                    p.library.is_some() || named.trim() == p.root.to_string_lossy(),
                     "DSH workspace mismatch"
                 );
             } else {
@@ -165,6 +180,9 @@ fn manifest(p: &Project, s: &Source) -> Result<Vec<PathBuf>> {
         }
         Agent::Codex => {
             add_if(root, "MEMORY.md", &mut paths)?;
+            if p.library.is_some() {
+                add_if(root, "memory_summary.md", &mut paths)?;
+            }
             list(&root.join("extensions/ad_hoc/notes"), &mut paths)?;
             if s.include_rollouts {
                 list(&root.join("rollout_summaries"), &mut paths)?;
@@ -194,7 +212,9 @@ pub fn stamp(p: &Project, s: &Source) -> Result<String> {
         return legacy_stamp(&s.path);
     }
     let mut h = blake3::Hasher::new();
-    for path in manifest(p, s)? {
+    let paths = manifest(p, s)?;
+    h.update(source_scope(p, s)?.key.as_bytes());
+    for path in paths {
         let m = fs::symlink_metadata(&path)?;
         h.update(path.as_os_str().as_encoded_bytes());
         h.update(&m.len().to_le_bytes());
@@ -222,10 +242,12 @@ pub fn incremental(
         return legacy_snapshot(p, s, known);
     }
     let paths = manifest(p, s)?;
+    let scope = source_scope(p, s)?;
     let mut notes = vec![];
     let mut hash = blake3::Hasher::new();
-    const FORMAT: &str = "parser-v12";
+    const FORMAT: &str = "parser-v13";
     hash.update(FORMAT.as_bytes());
+    hash.update(scope.key.as_bytes());
     let mut total = 0;
     for path in &paths {
         let rel = path
@@ -240,7 +262,10 @@ pub fn incremental(
         hash.update(blake3::hash(raw.as_bytes()).as_bytes());
         notes.push((rel, raw));
     }
-    ensure!(paths == manifest(p, s)?, "source changed during scan");
+    ensure!(
+        paths == manifest(p, s)? && scope == source_scope(p, s)?,
+        "source changed during scan"
+    );
     let digest = hash.finalize().to_hex().to_string();
     if known == Some(&digest) {
         return Ok(None);
@@ -253,7 +278,7 @@ pub fn incremental(
     let mut ids = BTreeSet::new();
     for (rel, raw) in notes {
         let doc = fingerprint(rel);
-        let digest = fingerprint(&format!("{FORMAT}\\0{raw}"));
+        let digest = scope.identity(&format!("{FORMAT}\\0{raw}"));
         if let Some((old, skipped)) = previous.remove(&doc)
             && old == digest
         {
@@ -268,6 +293,7 @@ pub fn incremental(
         }
         snap.dirty.insert(doc.clone());
         snap.current = doc.clone();
+        snap.scope = scope.clone();
         let before = snap.skipped;
         ensure!(
             !raw.trim().is_empty(),
@@ -334,9 +360,9 @@ fn legacy_snapshot(p: &Project, s: &Source, known: Option<&str>) -> Result<Optio
         "live core requires the author column"
     );
     let mut stmt = db.prepare(if has_author {
-        "SELECT fact_id,content FROM core_facts WHERE workspace=? AND pinned=0 AND source='model' ORDER BY fact_id"
+        "SELECT fact_id,content,workspace FROM core_facts WHERE (?1 OR workspace=?2) AND pinned=0 AND source='model' ORDER BY fact_id"
     } else {
-        "SELECT fact_id,content FROM core_facts WHERE workspace=? AND pinned=0 ORDER BY fact_id"
+        "SELECT fact_id,content,workspace FROM core_facts WHERE (?1 OR workspace=?2) AND pinned=0 ORDER BY fact_id"
     })?;
     let mut h = blake3::Hasher::new();
     h.update(b"core-model-v1");
@@ -345,10 +371,28 @@ fn legacy_snapshot(p: &Project, s: &Source, known: Option<&str>) -> Result<Optio
         current: "legacy".into(),
         ..Default::default()
     };
-    for row in stmt.query_map([p.root.to_string_lossy()], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })? {
-        let (key, text) = row?;
+    for row in stmt.query_map(
+        rusqlite::params![p.library.is_some(), p.root.to_string_lossy()],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        },
+    )? {
+        let (key, text, workspace) = row?;
+        if p.library.is_some() {
+            let Some(scope) = workspace
+                .as_deref()
+                .and_then(|w| Namespace::workspace(Path::new(w)))
+            else {
+                snap.skipped += 1;
+                continue;
+            };
+            h.update(scope.key.as_bytes());
+            snap.scope = scope;
+        }
         h.update(blake3::hash(key.as_bytes()).as_bytes());
         h.update(blake3::hash(text.as_bytes()).as_bytes());
         snap.add(&key, &text, "", None, None)?;
@@ -361,7 +405,7 @@ fn legacy_snapshot(p: &Project, s: &Source, known: Option<&str>) -> Result<Optio
     Ok((known != Some(&snap.digest)).then_some(snap))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct Front {
     id: String,
@@ -411,6 +455,14 @@ fn plastic(snap: &mut Snapshot, p: &Project, raw: &str, ids: &mut BTreeSet<Strin
         "invalid or repeated DSH ID"
     );
     if !allowed(&f, p, true) || f.status != "active" {
+        snap.skipped += 1;
+        return Ok(());
+    }
+    if p.library.is_some()
+        && f.cwd
+            .as_ref()
+            .is_some_and(|cwd| Namespace::workspace(Path::new(cwd)).as_ref() != Some(&snap.scope))
+    {
         snap.skipped += 1;
         return Ok(());
     }
@@ -466,7 +518,7 @@ fn plastic(snap: &mut Snapshot, p: &Project, raw: &str, ids: &mut BTreeSet<Strin
             let text = parts.join(" ");
             let k = format!("{}\0{}", f.id, text);
             snap.add(&k, &text, &label, None, None)?;
-            if let Some(r) = snap.records.get_mut(&fingerprint(&k)) {
+            if let Some(r) = snap.records.get_mut(&snap.scope.identity(&k)) {
                 r.component_hashes = parts.iter().map(|s| fingerprint(&normalize(s))).collect();
             }
             cursor += 2;
@@ -519,9 +571,24 @@ fn opposite_cases<'a>(lead: &str, lines: &'a [String]) -> Option<&'a [String]> {
 fn allowed(f: &Front, p: &Project, unscoped: bool) -> bool {
     !f.private
         && (f.status.is_empty() || f.status == "active")
-        && f.project.as_ref().is_none_or(|x| x == &p.id)
-        && f.cwd.as_ref().is_none_or(|x| Path::new(x) == p.root)
-        && (unscoped || f.project.is_some() || f.cwd.is_some())
+        && (p.library.is_some()
+            || (f.project.as_ref().is_none_or(|x| x == &p.id)
+                && f.cwd.as_ref().is_none_or(|x| Path::new(x) == p.root)
+                && (unscoped || f.project.is_some() || f.cwd.is_some())))
+}
+
+fn named_scope(p: &Project, f: Option<&Front>) -> Result<Namespace> {
+    if p.library.is_some()
+        && let Some(meta) = f
+    {
+        if let Some(cwd) = &meta.cwd {
+            return Namespace::workspace(Path::new(cwd)).context("invalid note workspace");
+        }
+        if let Some(id) = &meta.project {
+            return Namespace::named(id).context("invalid project marker");
+        }
+    }
+    Ok(Namespace::default())
 }
 
 /// Some technical notes combine operational examples with a storage location.
@@ -586,20 +653,43 @@ fn codex(snap: &mut Snapshot, p: &Project, s: &Source, rel: &str, raw: &str) -> 
         snap.skipped += 1;
         return Ok(());
     }
+    snap.scope = named_scope(p, meta.as_ref())?;
     let cleaned = markdown_text(raw);
     let raw = cleaned.as_str();
+    // The global summary is a routing index. Only its explicit preference bullets are facts.
+    if rel == "memory_summary.md" {
+        let mut preferences = false;
+        for line in raw.lines() {
+            if line.starts_with('#') {
+                preferences = line.trim().eq_ignore_ascii_case("## User preferences");
+            } else if preferences && line.starts_with("- ") {
+                let body = normalize(plain_line(line));
+                let key = format!("{rel}\0{body}");
+                snap.add(&key, &body, "", None, None)?;
+                if let Some(r) = snap.records.get_mut(&snap.scope.identity(&key)) {
+                    r.section = Some((String::new(), "preference"));
+                }
+            }
+        }
+        return Ok(());
+    }
     if Path::new(rel).starts_with("rollout_summaries") {
         let mut cwds = raw
             .lines()
             .take(16)
             .filter_map(|l| l.strip_prefix("cwd: "))
             .map(str::trim);
+        let first = cwds.next();
         if !s.include_rollouts
-            || cwds.next().is_none_or(|x| Path::new(x) != p.root)
+            || first.is_none_or(|x| p.library.is_none() && Path::new(x) != p.root)
             || cwds.next().is_some()
         {
             snap.skipped += 1;
             return Ok(());
+        }
+        if p.library.is_some() {
+            snap.scope = Namespace::workspace(Path::new(first.unwrap_or_default()))
+                .context("invalid rollout marker")?;
         }
         let mut reusable = false;
         for line in raw.lines() {
@@ -627,10 +717,7 @@ fn codex(snap: &mut Snapshot, p: &Project, s: &Source, rel: &str, raw: &str) -> 
         return Ok(());
     }
     if !raw.lines().any(|l| l.starts_with("# Task Group:")) {
-        // Custom memories must be explicitly bound. Never ingest an unknown global index.
-        if let Some(f) = meta
-            && allowed(&f, p, s.allow_unscoped)
-        {
+        if p.library.is_some() || meta.is_some_and(|f| allowed(&f, p, s.allow_unscoped)) {
             for l in prose(raw) {
                 snap.anonymous(rel, &l, None)?;
             }
@@ -648,8 +735,15 @@ fn codex(snap: &mut Snapshot, p: &Project, s: &Source, rel: &str, raw: &str) -> 
             snap.skipped += 1;
             continue;
         };
-        if cwds.next().is_some() || Path::new(cwd.trim()) != p.root {
+        if cwds.next().is_some() || (p.library.is_none() && Path::new(cwd.trim()) != p.root) {
             continue;
+        }
+        if p.library.is_some() {
+            let Some(ns) = Namespace::workspace(Path::new(cwd.trim())) else {
+                snap.skipped += 1;
+                continue;
+            };
+            snap.scope = ns;
         }
         let title = group.lines().next().unwrap_or("").trim();
         let label = if title.len() <= 256 && !unsafe_text(title) {
@@ -678,12 +772,12 @@ fn codex(snap: &mut Snapshot, p: &Project, s: &Source, rel: &str, raw: &str) -> 
                 }
                 let key = format!("{rel}\0{body}");
                 snap.add(&key, &body, label, None, None)?;
-                if let Some(r) = snap.records.get_mut(&fingerprint(&key)) {
+                if let Some(r) = snap.records.get_mut(&snap.scope.identity(&key)) {
                     let refs = body[crate::text::codex_content(&body).len()..].trim();
                     let group = if refs.is_empty() || title.is_empty() {
                         String::new()
                     } else {
-                        fingerprint(&format!("{title}\0{refs}"))
+                        snap.scope.identity(&format!("{title}\0{refs}"))
                     };
                     r.section = Some((group, kind));
                 }
@@ -696,7 +790,8 @@ fn codex(snap: &mut Snapshot, p: &Project, s: &Source, rel: &str, raw: &str) -> 
 fn hermes(snap: &mut Snapshot, p: &Project, s: &Source, rel: &str, raw: &str) -> Result<()> {
     for block in raw.split("\n§\n") {
         let (f, body) = front(block.trim_start())?;
-        if allowed(&f.unwrap_or_default(), p, s.allow_unscoped) {
+        if allowed(&f.clone().unwrap_or_default(), p, s.allow_unscoped) {
+            snap.scope = named_scope(p, f.as_ref())?;
             snap.anonymous(rel, body, None)?;
         } else {
             snap.skipped += 1;
@@ -711,6 +806,7 @@ fn openclaw(snap: &mut Snapshot, p: &Project, s: &Source, rel: &str, raw: &str) 
         snap.skipped += 1;
         return Ok(());
     }
+    snap.scope = named_scope(p, f.as_ref())?;
     let stem = Path::new(rel)
         .file_stem()
         .and_then(|x| x.to_str())

@@ -72,6 +72,31 @@ BEGIN
   INSERT OR IGNORE INTO reconsider VALUES(new.fact);
 END;
 CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(body,labels,tokenize='unicode61 tokenchars ''_''');
+-- Native token postings track the same FTS rows used by recall.
+CREATE VIRTUAL TABLE IF NOT EXISTS vocabulary USING fts5vocab(words, instance);
+CREATE TABLE IF NOT EXISTS provenance(
+  origin INTEGER PRIMARY KEY REFERENCES origins ON DELETE CASCADE,
+  scope TEXT NOT NULL, label TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS by_scope ON provenance(scope);
+CREATE INDEX IF NOT EXISTS by_label ON provenance(label,scope);
+CREATE TABLE IF NOT EXISTS lexemes(
+  origin INTEGER NOT NULL REFERENCES origins ON DELETE CASCADE,
+  word TEXT NOT NULL, category TEXT NOT NULL, PRIMARY KEY(origin,word)
+) STRICT;
+CREATE INDEX IF NOT EXISTS term_evidence ON lexemes(word,origin);
+CREATE TABLE IF NOT EXISTS aliases(
+  origin INTEGER NOT NULL REFERENCES origins ON DELETE CASCADE,
+  term TEXT NOT NULL, expansion TEXT NOT NULL, kind TEXT NOT NULL, anchor TEXT NOT NULL,
+  PRIMARY KEY(origin,term,expansion)
+) STRICT;
+CREATE INDEX IF NOT EXISTS lookup_term ON aliases(anchor,origin);
+CREATE TRIGGER IF NOT EXISTS withdraw_terms AFTER UPDATE OF active,role,fact ON origins
+BEGIN
+  DELETE FROM aliases WHERE origin=old.id;
+  DELETE FROM lexemes WHERE origin=old.id;
+  DELETE FROM provenance WHERE origin=old.id AND new.active=0;
+END;
 CREATE TABLE IF NOT EXISTS changes(
   id INTEGER PRIMARY KEY, project TEXT NOT NULL, source TEXT NOT NULL, record TEXT NOT NULL,
   generation INTEGER NOT NULL, fact INTEGER NOT NULL, action TEXT NOT NULL, at INTEGER NOT NULL

@@ -70,7 +70,7 @@ impl Store {
         let mut db = Connection::open(path)?;
         db.busy_timeout(Duration::from_millis(2000))?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 4, "state schema is newer than this executable");
+        ensure!(version <= 5, "state schema is newer than this executable");
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.execute_batch(include_str!("schema.sql"))?;
         if version < 4 {
@@ -91,7 +91,12 @@ impl Store {
                     (SELECT digest FROM body_keys WHERE fact=origins.parent)",
                 [],
             )?;
-            tx.pragma_update(None, "user_version", 4)?;
+            tx.commit()?;
+        }
+        if version < 5 {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute("UPDATE sources SET signature=''", [])?;
+            tx.pragma_update(None, "user_version", 5)?;
             tx.commit()?;
         }
         Ok(Self {
@@ -286,7 +291,7 @@ impl Store {
 }
 pub(crate) fn policy_matches(db: &Connection, sig: &str) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM meta WHERE k='policy' AND value=?)",
+        "SELECT EXISTS(SELECT 1 FROM meta WHERE k='policy' AND value=?) AND NOT EXISTS(SELECT 1 FROM sources WHERE signature='')",
         [sig],
         |r| r.get(0),
     )?)
@@ -325,7 +330,15 @@ fn apply_source(
             report.blocked += 1;
             continue;
         }
-        let hash = fingerprint(&format!("{}\0{}", r.topic.as_deref().unwrap_or(""), r.body));
+        let mut r = r;
+        if !r.scope.key.is_empty()
+            && let Some(topic) = &r.topic
+        {
+            r.topic = Some(format!("{}:{topic}", r.scope.key));
+        }
+        let hash = r
+            .scope
+            .identity(&format!("{}\0{}", r.topic.as_deref().unwrap_or(""), r.body));
         if blocked.query_row(
             params![
                 project,
@@ -494,13 +507,27 @@ fn upsert(
     if let Some((_, prior, true, _, role, _, oid)) = &old
         && *prior == sig
     {
+        let rebuild = !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM provenance WHERE origin=?)",
+            [oid],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if rebuild {
+            crate::lexicon::index(tx, *oid, &r, role == "original")?;
+        }
         // Refresh derived terms without advancing revisions or exposure history.
         if role == "original"
-            && (crate::text::has_fullwidth(&r.body) || crate::text::has_fullwidth(&r.labels))
+            && (rebuild
+                || crate::text::has_fullwidth(&r.body)
+                || crate::text::has_fullwidth(&r.labels))
         {
             tx.execute(
                 "UPDATE words SET body=?, labels=? WHERE rowid=?",
-                params![lexical(&r.body), lexical(&r.labels), oid],
+                params![
+                    lexical(&r.body),
+                    crate::library::labels(&r.labels, &r.scope.key),
+                    oid
+                ],
             )?;
         }
         if let Some((family, "preference")) = &r.section
@@ -542,6 +569,7 @@ fn upsert(
         expires=excluded.expires,signature=excluded.signature RETURNING id",
         params![project,s.id,r.key,generation,id,role,parent,r.expires,sig],|row|row.get(0))?;
     tx.execute("DELETE FROM words WHERE rowid=?", [oid])?;
+    crate::lexicon::index(tx, oid, &r, role == "original")?;
     if let Some((family, kind)) = r.section {
         tx.execute(
             "INSERT OR REPLACE INTO sections VALUES(?,?,?)",
@@ -562,7 +590,11 @@ fn upsert(
     if role == "original" {
         tx.execute(
             "INSERT INTO words(rowid,body,labels) VALUES(?,?,?)",
-            params![oid, lexical(&r.body), lexical(&r.labels)],
+            params![
+                oid,
+                lexical(&r.body),
+                crate::library::labels(&r.labels, &r.scope.key)
+            ],
         )?;
     }
     tx.execute("INSERT INTO changes(project,source,record,generation,fact,action,at) VALUES(?,?,?,?,?,?,unixepoch())",

@@ -5,11 +5,11 @@ import json
 import os
 import platform
 import plistlib
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -26,6 +26,18 @@ def main():
     parser.add_argument("--dest", type=Path, default=ROOT / "target/MemoryBridge.app")
     parser.add_argument("--samples", type=Path)
     parser.add_argument("--compiled", type=Path)
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Build a preview panel without desktop controls.",
+    )
+    parser.add_argument(
+        "--workspace",
+        type=Path,
+        action="append",
+        default=[],
+        help="Preview workspace. May be repeated.",
+    )
     args = parser.parse_args()
     if platform.system() != "Darwin":
         raise SystemExit("requires macOS")
@@ -34,6 +46,18 @@ def main():
     if len(config["projects"]) != 1 or home.stat().st_mode & 0o077:
         raise SystemExit("choose a private single-project home")
     title = args.name or config["projects"][0]["id"]
+    project = config["projects"][0]
+    bound = Path(project["root"])
+    spaces = list(dict.fromkeys(p.resolve(strict=True) for p in args.workspace))
+    if any(
+        not p.is_dir()
+        or not p.is_relative_to(bound)
+        or (p != bound and project.get("library") is None)
+        for p in spaces
+    ):
+        raise SystemExit("workspace is outside this collection")
+    if args.offline and (args.compiled or not (home / "state.sqlite").is_file()):
+        raise SystemExit("offline preview requires a synced index and a new build")
     target = ROOT / "target"
     target.mkdir(exist_ok=True)
     dest = args.dest.absolute()
@@ -51,8 +75,8 @@ def main():
                 next(
                     x
                     for x in [
-                        ROOT / "target/release/memorybridge",
                         ROOT / "bin/memorybridge",
+                        ROOT / "target/release/memorybridge",
                     ]
                     if x.is_file()
                 )
@@ -88,14 +112,23 @@ def main():
             )
         (resources / "Bridge.json").write_text(
             json.dumps(
-                dict(root=str(ROOT), home=str(home), title=title, samples=samples),
+                dict(
+                    root=str(ROOT),
+                    home=str(home),
+                    title=title,
+                    samples=samples,
+                    offline=args.offline,
+                    spaces=list(map(str, spaces or [bound])),
+                ),
                 ensure_ascii=False,
             )
         )
         info = dict(
             CFBundleName="MemoryBridge",
-            CFBundleDisplayName="MemoryBridge",
-            CFBundleIdentifier="local.memorybridge.panel",
+            CFBundleDisplayName="MemoryBridge 预览" if args.offline else "MemoryBridge",
+            CFBundleIdentifier="local.memorybridge.snapshot"
+            if args.offline
+            else "local.memorybridge.panel",
             CFBundleExecutable="MemoryBridge",
             CFBundlePackageType="APPL",
             CFBundleInfoDictionaryVersion="6.0",

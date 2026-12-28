@@ -123,6 +123,7 @@ def main():
         description="One project, optional DSH/Codex launch overlays. Does not modify host profiles."
     )
     p.add_argument("--home", type=Path, required=True)
+    p.add_argument("--cwd", type=Path, help="Use a specific workspace in this library.")
     p.add_argument(
         "action",
         choices=[
@@ -154,6 +155,13 @@ def main():
         raise SystemExit("pair requires a single project configuration")
     project = config["projects"][0]
     cwd = Path(project["root"])
+    if opt.cwd is not None and opt.action in ("codex", "dsh", "plan", "probe"):
+        selected = opt.cwd.resolve(strict=True)
+        if not selected.is_dir() or not selected.is_relative_to(cwd) or (
+            selected != cwd and project.get("library") is None
+        ):
+            raise SystemExit("choose a directory inside the configured workspace")
+        cwd = selected
     exe = BINARY.resolve()
     mb = [str(exe), "--home", str(home)]
     if opt.action in ("stop", "status", "doctor", "ping"):

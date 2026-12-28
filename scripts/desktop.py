@@ -1,4 +1,4 @@
-"""Reversible local desktop bindings for a single pre-authorized project.
+"""Reversible local desktop bindings for one project or one shared library.
 
 The user config is only opened for writing by the explicit install/remove actions.
 Run status or preview without printing host settings or the contents of the index.
@@ -9,12 +9,12 @@ import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import shlex
 import stat
 import subprocess
 import sys
 import uuid
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = ROOT / "bin/memorybridge"
@@ -106,8 +106,12 @@ class Desktop:
             raise ValueError("公共库需要 0700 目录")
         self.config = json.loads(raw(self.home / "config.json"))
         projects = self.config["projects"]
-        if len(projects) != 1 or set(projects[0]["targets"]) != {"dsh", "codex"}:
-            raise ValueError("只支持已授权给 DSH 和 Codex 的单项目")
+        if len(projects) != 1:
+            raise ValueError("桌面接入需要一份项目或共享库配置")
+        self.library = projects[0].get("library") is not None
+        targets = set(projects[0]["targets"])
+        if not {"dsh", "codex"} <= targets or (not self.library and len(targets) != 2):
+            raise ValueError("桌面接入需要同时启用 DSH 和 Codex")
         self.project = projects[0]
         self.root = Path(self.project["root"])
         personal = Path.home().resolve()
@@ -131,7 +135,7 @@ class Desktop:
 
     def state(self, enabled):
         return {
-            "version": 1,
+            "version": 2 if self.library else 1,
             "root": str(self.root),
             "project": self.project["id"],
             "enabled": enabled,
@@ -282,6 +286,8 @@ export async function apply(ctx) {
         }
         return dict(
             managed=bool(since),
+            library=self.library,
+            lexicon=info.get("lexicon", {}),
             enabled=self.enabled(),
             running=running,
             synced=bool(details.get("synced")),
@@ -293,8 +299,8 @@ export async function apply(ctx) {
             last=last,
             hits=hits,
             facts=info.get("live_facts", 0),
-            sources=len(self.project["sources"]),
-            healthy=sum(bool(i.get("scan", {}).get("healthy")) for i in srcs),
+            sources=len(srcs) if running else len(self.project["sources"]),
+            healthy=sum(bool((i.get("scan") or {}).get("healthy")) for i in srcs),
             budget=limits.get("auto", 256),
             session=limits.get("session", 1024),
             conflicts=info.get("conflicting_topics", 0),
@@ -340,8 +346,36 @@ export async function apply(ctx) {
             fcntl.flock(handle, fcntl.LOCK_EX)
             self.call("stop", strict=False)
 
-    def preview(self, agent, question):
-        if not self.enabled():
+    def snapshot(self):
+        """Only index metadata. Do not inspect either desktop profile."""
+        details = self.call("status", timeout=5)
+        info = details["projects"][0]
+        sources = info["sources"]
+        limits = details["limits"]
+        return dict(
+            offline=True,
+            managed=False,
+            enabled=False,
+            running=False,
+            synced=details["synced"],
+            library=self.library,
+            lexicon=info["lexicon"],
+            root=str(self.root),
+            codex=False,
+            dsh=False,
+            loaded=0,
+            last={},
+            facts=info["live_facts"],
+            sources=len(sources),
+            healthy=sum(bool((s.get("scan") or {}).get("healthy")) for s in sources),
+            budget=limits["auto"],
+            session=limits["session"],
+            conflicts=info["conflicting_topics"],
+            pending=info["suspect"],
+        )
+
+    def preview(self, agent, question, cwd=None, offline=False):
+        if not offline and not self.enabled():
             raise RuntimeError("共享已暂停")
         if (
             agent not in ("codex", "dsh")
@@ -349,13 +383,21 @@ export async function apply(ctx) {
             or len(question) > 1000
         ):
             raise ValueError("请输入 1 到 1000 个字符")
-        self.start()
+        directory = self.root if cwd is None else cwd.resolve(strict=True)
+        if not directory.is_dir() or not directory.is_relative_to(self.root):
+            raise ValueError("预览目录超出接入范围")
+        if not self.library and directory != self.root:
+            raise ValueError("单项目预览请使用项目根目录")
+        if not offline:
+            self.start()
         return self.call(
-            "recall",
+            "preview" if offline else "recall",
             data=dict(
                 action="preview",
-                dsh_gpt=agent == "dsh" and raw(self.home / "desktop-dsh.gpt") == b"1",
-                cwd=str(self.root),
+                dsh_gpt=not offline
+                and agent == "dsh"
+                and raw(self.home / "desktop-dsh.gpt") == b"1",
+                cwd=str(directory),
                 agent=agent,
                 session="preview-" + str(uuid.uuid4()),
                 turn="1",
@@ -525,16 +567,24 @@ def main():
         choices=["plan", "install", "status", "pause", "resume", "preview", "remove"],
     )
     parser.add_argument("--agent", choices=["dsh", "codex"])
+    parser.add_argument("--cwd", type=Path)
+    parser.add_argument("--offline", action="store_true")
     parser.add_argument("--expect", nargs=3)
     args = parser.parse_args()
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     desktop = Desktop(args.home)
+    if args.offline:
+        if args.action == "status":
+            return desktop.snapshot()
+        if args.action == "preview":
+            return desktop.preview(args.agent, sys.stdin.read(4096), args.cwd, True)
+        raise ValueError("离线预览只支持检索和查看索引状态")
     if args.action == "plan":
         return desktop.diagnostic()
     if args.action == "status":
         return desktop.status()
     if args.action == "preview":
-        return desktop.preview(args.agent, sys.stdin.read(4096))
+        return desktop.preview(args.agent, sys.stdin.read(4096), args.cwd)
     lock = desktop.home / "desktop-change.lock"
     if lock.is_symlink():
         raise ValueError("设置锁不可用")

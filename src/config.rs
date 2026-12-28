@@ -68,13 +68,62 @@ impl Source {
     pub fn signature(&self) -> String {
         // Include the lexical projection version so existing sources refresh once.
         let source = serde_json::to_string(self).expect("validated source");
-        fingerprint(&format!("lexical-v2\0{source}"))
+        fingerprint(&format!("lexical-v3\0{source}"))
+    }
+}
+
+pub type AliasMap = BTreeMap<String, Vec<String>>;
+
+fn validate_aliases(aliases: &AliasMap) -> Result<()> {
+    ensure!(
+        aliases.len() <= 256
+            && aliases.iter().all(|(k, v)| !k.trim().is_empty()
+                && k.len() <= 128
+                && v.len() <= 12
+                && v.iter().all(|x| !x.trim().is_empty() && x.len() <= 128)),
+        "invalid aliases"
+    );
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Library {
+    /// Keys are absolute workspace roots. Short project names are never used here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workspace_aliases: BTreeMap<PathBuf, AliasMap>,
+    /// Retain the opaque session partition when upgrading a single-project store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<Source>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsh_catalog: Option<PathBuf>,
+}
+
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Retrieval {
+    Classic,
+    Lexicon,
+    #[default]
+    Adaptive,
+}
+
+impl Retrieval {
+    fn adaptive(&self) -> bool {
+        *self == Self::Adaptive
     }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
+    /// Shared library. Known workspaces are collected without individual enrollment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<Library>,
+    #[serde(default, skip_serializing_if = "Retrieval::adaptive")]
+    pub retrieval: Retrieval,
     pub id: String,
     pub root: PathBuf,
     pub targets: Vec<Agent>,
@@ -82,11 +131,16 @@ pub struct Project {
     #[serde(default)]
     pub handoff: bool,
     #[serde(default)]
-    pub aliases: BTreeMap<String, Vec<String>>,
+    pub aliases: AliasMap,
 }
 impl Project {
     pub fn key(&self) -> String {
-        fingerprint(&format!("{}\0{}", self.id, self.root.display()))
+        let key = format!("{}\0{}", self.id, self.root.display());
+        if self.library.is_some() {
+            fingerprint(&format!("library\0{key}"))
+        } else {
+            fingerprint(&key)
+        }
     }
     pub fn source(&self, id: &str) -> Option<&Source> {
         self.sources.iter().find(|s| s.id == id)
@@ -156,11 +210,35 @@ impl Config {
     pub(crate) fn read_policy(home: &Path) -> Result<Self> {
         let path = home.join("config.json");
         ensure!(!path.is_symlink(), "config must be a regular file");
-        let cfg: Self = serde_json::from_slice(
+        let mut cfg: Self = serde_json::from_slice(
             &fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?,
         )?;
-        cfg.validate(home)?;
+        cfg.expand(home)?;
         Ok(cfg)
+    }
+    pub fn expand(&mut self, home: &Path) -> Result<()> {
+        for p in &mut self.projects {
+            if let Some(library) = &p.library {
+                for s in &library.profiles {
+                    if !p.sources.iter().any(|bound| bound.id == s.id)
+                        && s.path.try_exists()?
+                        && canonical(&s.path)? == s.path
+                    {
+                        p.sources.push(s.clone());
+                    }
+                }
+            }
+            if let Some(catalog) = p.library.as_ref().and_then(|l| l.dsh_catalog.as_ref()) {
+                ensure!(
+                    catalog.is_absolute()
+                        && !catalog.starts_with(home)
+                        && !home.starts_with(catalog),
+                    "invalid DSH catalog"
+                );
+                crate::setup::expand_dsh(catalog, &mut p.sources)?;
+            }
+        }
+        self.validate(home)
     }
     pub fn load(home: &Path) -> Result<Self> {
         let cfg = Self::read_policy(home)?;
@@ -196,6 +274,27 @@ impl Config {
         let mut ids = BTreeSet::new();
         let mut roots = BTreeSet::new();
         for p in &self.projects {
+            if let Some(lib) = &p.library {
+                ensure!(
+                    !p.handoff && self.projects.len() == 1,
+                    "a shared library uses one collection without handoffs"
+                );
+                ensure!(
+                    lib.session_namespace
+                        .as_ref()
+                        .is_none_or(|s| s.len() == 64 && s.bytes().all(|v| v.is_ascii_hexdigit())),
+                    "invalid session namespace"
+                );
+                for (path, groups) in &lib.workspace_aliases {
+                    ensure!(
+                        path.starts_with(&p.root)
+                            && crate::library::Namespace::workspace(path).is_some()
+                            && (!path.exists() || canonical(path)? == *path),
+                        "invalid workspace alias root"
+                    );
+                    validate_aliases(groups)?;
+                }
+            }
             ensure!(
                 safe_label(&p.id) && ids.insert(&p.id),
                 "invalid or repeated project ID"
@@ -240,8 +339,8 @@ impl Config {
                     "include_rollouts only applies to Codex"
                 );
                 ensure!(
-                    !s.live_core || crate::native::legacy(s),
-                    "live_core requires an explicit DSH memory-core.db source"
+                    !s.live_core || (p.library.is_none() && crate::native::legacy(s)),
+                    "live_core requires a single-workspace DSH memory-core.db source"
                 );
                 if let Some(t) = &s.targets {
                     ensure!(
@@ -250,14 +349,7 @@ impl Config {
                     );
                 }
             }
-            ensure!(
-                p.aliases.len() <= 256
-                    && p.aliases.iter().all(|(k, v)| !k.trim().is_empty()
-                        && k.len() <= 128
-                        && v.len() <= 12
-                        && v.iter().all(|x| !x.trim().is_empty() && x.len() <= 128)),
-                "invalid aliases"
-            );
+            validate_aliases(&p.aliases)?;
         }
         Ok(())
     }

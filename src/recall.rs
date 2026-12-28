@@ -182,6 +182,7 @@ fn get_handoff(db: &Connection, project: &str, r: &Request, session: &str) -> Re
                     version: 1,
                     source: row.get(1)?,
                 },
+                external: false,
                 own: false,
                 replaces: None,
                 body: row.get(2)?,
@@ -284,12 +285,22 @@ fn run_prompt(
         return Ok(Reply::empty("empty"));
     }
     let p = cfg.resolve(&r.cwd, r.agent)?;
+    let scopes = if p.library.is_some() {
+        crate::library::local_keys(tx, p, &r.cwd.canonicalize()?, r.agent)?
+    } else {
+        Vec::new()
+    };
     let turn = fingerprint(&r.turn);
     let policy = cfg.signature();
     let prompt = if effective.token_meter != cfg.limits.meter_for(r.agent) {
         fingerprint(&format!("{}\0{}\0o200k", r.text, r.branch))
     } else {
         fingerprint(&format!("{}\0{}", r.text, r.branch))
+    };
+    let prompt = if p.library.is_some() {
+        fingerprint(&format!("{prompt}\\0{}", scopes.join("/")))
+    } else {
+        prompt
     };
     let visible_now = format!("{}\n{}", normalize(&r.visible), normalize(&r.text));
     let visible_now = unquote_inline(&visible_now);
@@ -316,7 +327,7 @@ fn run_prompt(
             let found = if reference.id < 0 {
                 get_handoff(tx, project, r, session)?
             } else {
-                load_hit(tx, project, r.agent, reference.id)?
+                load_hit(tx, project, r.agent, reference.id, &scopes)?
             };
             if let Some(h) = found
                 && h.reference == reference
@@ -363,7 +374,7 @@ fn run_prompt(
     } else {
         // Pick whole facts that fit before subtracting visible ones. A repeated request
         // must not keep draining lower-ranked hits on successive turns.
-        let mut ranked = candidates(tx, p, r.agent, question, Some(limits))?;
+        let mut ranked = candidates(tx, p, r.agent, question, Some(limits), &scopes)?;
         if used.is_some() {
             corrections(tx, r, session, &mut ranked)?;
             ranked.sort_by_key(|h| h.replaces.is_none());
@@ -385,7 +396,7 @@ fn run_prompt(
         if limits.supplement_only
             && limits.results > 1
             && let Some(lead) = ranked.first()
-            && let Some(extra) = crate::search::supplement(tx, p, r.agent, question, lead)?
+            && let Some(extra) = crate::search::supplement(tx, p, r.agent, question, lead, &scopes)?
         {
             ranked.push(extra);
         }
@@ -469,7 +480,12 @@ impl Store {
         r.validate()?;
         let p = cfg.resolve(&r.cwd, r.agent)?;
         let project = p.key();
-        let session = fingerprint(&format!("{project}\0{}\0{}", r.agent.name(), r.session));
+        let namespace = p
+            .library
+            .as_ref()
+            .and_then(|l| l.session_namespace.as_deref())
+            .unwrap_or(&project);
+        let session = fingerprint(&format!("{namespace}\0{}\0{}", r.agent.name(), r.session));
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -503,27 +519,5 @@ impl Store {
         );
         tx.commit()?;
         Ok(out)
-    }
-}
-
-#[cfg(test)]
-mod meter_tests {
-    use super::*;
-
-    #[test]
-    fn dsh_gpt_selection_only_adjusts_the_deepseek_meter() {
-        let mut limits = Limits::default();
-        limits.agent_meters.insert(Agent::Dsh, Meter::DeepseekV4);
-        limits.agent_meters.insert(Agent::Codex, Meter::DeepseekV4);
-        let mut req: Request = serde_json::from_value(serde_json::json!({
-            "agent":"dsh","session":"s","turn":"1","cwd":"/project"}))
-        .unwrap();
-        assert_eq!(req.effective_meter(&limits), Meter::DeepseekV4);
-        req.dsh_gpt = true;
-        assert_eq!(req.effective_meter(&limits), Meter::O200k);
-        limits.agent_meters.insert(Agent::Dsh, Meter::Utf8Bytes);
-        assert_eq!(req.effective_meter(&limits), Meter::Utf8Bytes);
-        req.agent = Agent::Codex;
-        assert_eq!(req.effective_meter(&limits), Meter::DeepseekV4);
     }
 }

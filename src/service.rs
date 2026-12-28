@@ -110,6 +110,16 @@ pub fn call(home: &Path, msg: &Message) -> Result<Reply> {
 // replacement must not leave the source stale until the full reconciliation.
 fn watch_paths(home: &Path, cfg: &Config) -> std::collections::BTreeSet<PathBuf> {
     let mut dirs = std::collections::BTreeSet::from([home.to_path_buf()]);
+    for library in cfg.projects.iter().filter_map(|p| p.library.as_ref()) {
+        if let Some(path) = &library.dsh_catalog {
+            dirs.insert(path.clone());
+        }
+        for s in &library.profiles {
+            if let Some(parent) = s.path.parent() {
+                dirs.insert(parent.to_path_buf());
+            }
+        }
+    }
     for s in cfg.projects.iter().flat_map(|p| &p.sources) {
         if crate::native::legacy(s) {
             if let Some(dir) = s.path.parent() {
@@ -263,7 +273,10 @@ impl Monitor {
             }
             let full = Instant::now() >= self.next_full;
             let paths_changed = self.native.is_some() && layout(&home, &cfg) != self.layout;
-            if self.native.is_some() && !event && !full && !retry && !paths_changed {
+            let idle = self.native.is_some() && !event && !full && !retry && !paths_changed;
+            // A new subdirectory can receive its marker after its parent creation
+            // event. Reconcile the catalog without parsing unchanged sources.
+            if idle && !cfg.projects.iter().any(|p| p.library.is_some()) {
                 continue;
             }
             let Ok(new) = Config::load(&home) else {
@@ -275,6 +288,9 @@ impl Monitor {
                 continue;
             };
             let reconfigure = new.signature() != cfg.signature();
+            if idle && !reconfigure {
+                continue;
+            }
             cfg = new;
             if reconfigure || full || paths_changed {
                 self.arm(&home, &cfg);

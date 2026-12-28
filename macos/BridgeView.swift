@@ -54,16 +54,28 @@ struct BridgeView: View {
   func section(_ s: Snapshot) -> some View {
     Panel {
       VStack(alignment: .leading, spacing: 15) {
-        HStack(spacing: 17) {
-          host(s, "codex")
-          Image(systemName: "arrow.left.arrow.right").foregroundStyle(.secondary)
-          host(s, "dsh")
+        if s.offline == true {
+          HStack(spacing: 16) {
+            Label("\(s.lexicon?["workspaces"] ?? 0) 个项目", systemImage: "folder")
+            Label("\(s.lexicon?["symbols"] ?? 0) 个标识符", systemImage: "number")
+            Label("\(s.lexicon?["phrases"] ?? 0) 个中文候选短语", systemImage: "textformat")
+            Spacer()
+          }.font(.system(size: 13, weight: .medium))
+        } else {
+          HStack(spacing: 17) {
+            host(s, "codex")
+            Image(systemName: "arrow.left.arrow.right").foregroundStyle(.secondary)
+            host(s, "dsh")
+          }
         }
         Divider()
         HStack(spacing: 16) {
-          Label(s.running ? "\(s.facts) 条记忆" : "按需检索", systemImage: "square.stack.3d.up")
           Label(
-            s.running ? "\(s.healthy)/\(s.sources) 个来源正常" : "\(s.sources) 个已选来源",
+            s.running || s.offline == true ? "\(s.facts) 条记忆" : "按需检索",
+            systemImage: "square.stack.3d.up")
+          Label(
+            s.running || s.offline == true
+              ? "\(s.healthy)/\(s.sources) 个来源正常" : "\(s.sources) 个已选来源",
             systemImage: "externaldrive")
           Spacer()
           Text("单轮 ≤ \(s.budget) · 会话 ≤ \(s.session) tokens")
@@ -76,7 +88,9 @@ struct BridgeView: View {
     HStack(alignment: .top, spacing: 9) {
       Image(systemName: "info.circle").foregroundStyle(ocean).padding(.top, 1)
       Group {
-        if !s.managed {
+        if s.offline == true {
+          Text("使用本地记忆快照。优先当前项目和通用偏好，其他项目仅在强相关时补充。")
+        } else if !s.managed {
           Text("接入后，在项目中正常打开两个应用即可。索引仅保存在本机。")
         } else if !s.bound {
           Text("接入配置发生了变化。请先暂停并核对配置，其他条目会保留。")
@@ -92,12 +106,14 @@ struct BridgeView: View {
             }
             if s.loaded == 0 { Text("DSH 正在等待加载。如果状态未更新，请完全退出并重新打开 DSH。") }
           }
+        } else if s.library == true {
+          Text("已启用共享库。优先当前项目和通用偏好，其他项目仅在强相关时补充。")
         } else {
           Text("仅在当前项目按需补充。两个应用继续各自保存原生记忆。")
         }
       }.fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: 3)
-      if s.active && (s.last["codex"] ?? 0) == 0 {
+      if s.offline != true && s.active && (s.last["codex"] ?? 0) == 0 {
         Button("打开设置") { NSWorkspace.shared.open(URL(string: "codex://settings")!) }
           .buttonStyle(.link).help("打开 Codex 设置，再选择 Hooks")
       }
@@ -110,6 +126,29 @@ struct BridgeView: View {
       VStack(alignment: .leading, spacing: 13) {
         HStack(spacing: 7) {
           Text("预览召回").font(.system(size: 16, weight: .semibold))
+          if let paths = model.config.spaces, paths.count > 1 {
+            Picker("项目", selection: $model.workspace) {
+              let options = paths.contains(model.workspace) ? paths : paths + [model.workspace]
+              ForEach(options, id: \.self) { path in
+                Text(URL(fileURLWithPath: path).lastPathComponent).tag(path)
+              }
+            }.labelsHidden().frame(maxWidth: 205).help(model.workspace)
+              .onChange(of: model.workspace) { model.preview = nil }
+          }
+          if model.state?.library == true && model.config.offline != true {
+            Button {
+              let panel = NSOpenPanel()
+              panel.canChooseFiles = false
+              panel.canChooseDirectories = true
+              panel.directoryURL = URL(fileURLWithPath: model.state?.root ?? "")
+              if panel.runModal() == .OK, let url = panel.url {
+                model.workspace = url.path
+                model.preview = nil
+              }
+            } label: {
+              Label("选择预览目录", systemImage: "folder.badge.plus").labelStyle(.iconOnly)
+            }.help("选择其他预览目录")
+          }
           Spacer()
           Text("提问应用").foregroundStyle(dim).font(.system(size: 12))
           Picker("", selection: $model.agent) {
@@ -117,7 +156,6 @@ struct BridgeView: View {
             Text("DSH").tag("dsh")
           }.labelsHidden().pickerStyle(.segmented).frame(width: 153)
             .onChange(of: model.agent) {
-              model.question = ""
               model.preview = nil
             }
         }
@@ -146,7 +184,7 @@ struct BridgeView: View {
         if let p = model.preview {
           VStack(alignment: .leading, spacing: 6) {
             HStack {
-              Text(p.text.isEmpty ? "未注入" : (model.agent == "codex" ? "来自 DSH" : "来自 Codex"))
+              Text(p.text.isEmpty ? "未注入" : p.source)
                 .fontWeight(.medium)
               Spacer()
               Text("+\(p.tokens) tokens").monospacedDigit().fontWeight(.semibold).foregroundStyle(
@@ -194,7 +232,7 @@ struct BridgeView: View {
           }
           .buttonStyle(.plain).help("刷新状态").keyboardShortcut("r")
         }
-        if let s = model.state {
+        if let s = model.state, s.offline != true {
           if s.managed {
             Button(action: { model.run(s.enabled ? "pause" : "resume") }) {
               Label(
@@ -239,14 +277,21 @@ struct BridgeView: View {
       Button("取消", role: .cancel) {}
       Button("接入") { model.run("install") }
     } message: {
-      Text("添加 DSH 桌面插件和 Codex 用户级钩子。只在绑定项目内检索。原生记忆保持只读，Codex 钩子由你审核。")
+      Text(
+        model.state?.library == true
+          ? "添加 DSH 桌面插件和 Codex 用户级钩子。在所选范围内检索共享库，命中内容会进入提问应用的上下文。Codex 钩子由你审核。"
+          : "添加 DSH 桌面插件和 Codex 用户级钩子，按当前共享范围检索。原生记忆保持只读，Codex 钩子由你审核。")
     }
     .alert("使用说明", isPresented: $showInfo) {
       Button("知道了") {}
     } message: {
-      Text(
-        "项目目录\n\(model.state?.root ?? "")\n\n1. 在 Codex 的「设置 → Hooks」或输入框的 Review hooks 中，核对 MemoryBridge 的 UserPromptSubmit 和 PostCompact 两项。\n\n2. DSH 会自动加载插件。如果一直显示未加载，再完全退出并打开 DSH。日常直接在项目里提问即可。\n\n3. 预览按新会话计算。真实会话还会排除已显示过的记录。共享内容会进入提问应用的模型上下文。\n\n关闭本窗口不影响共享。需要临时停用时点「暂停共享」。"
-      )
+      if model.config.offline == true {
+        Text("选择项目和提问应用，输入问题即可查看另一端的历史原文及新增 token。每次按新会话估算。预览只读隔离索引，不连接真实会话，不登记桌面钩子。")
+      } else {
+        Text(
+          "项目目录\n\(model.state?.root ?? "")\n\n1. 在 Codex 的「设置 → Hooks」或输入框的 Review hooks 中，核对 MemoryBridge 的 UserPromptSubmit 和 PostCompact 两项。\n\n2. DSH 会自动加载插件。如果一直显示未加载，再完全退出并打开 DSH。日常直接在项目里提问即可。\n\n3. 预览按新会话计算。真实会话还会排除已显示过的记录。共享内容会进入提问应用的模型上下文。\n\n关闭本窗口不影响共享。需要临时停用时点「暂停共享」。"
+        )
+      }
     }
     .alert(
       "操作未完成",

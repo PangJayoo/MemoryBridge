@@ -26,8 +26,11 @@ struct Cli {
 enum Command {
     /// Prepare one workspace. Use --dry-run to inspect without creating files.
     Init {
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
+        /// Index registered native profiles together. Defaults to the user's home for clients.
+        #[arg(long)]
+        library: bool,
+        #[arg(long)]
+        root: Option<PathBuf>,
         #[arg(long, default_value = "local")]
         project: String,
         /// Allowed readers. Without --source, discover only sources bound to this project.
@@ -63,6 +66,8 @@ enum Command {
     },
     /// Send one normalized request on stdin and show budget counters.
     Recall,
+    /// Preview a JSON request against a synced index, without a service or a receipt.
+    Preview,
     Search {
         #[arg(long)]
         agent: Agent,
@@ -112,18 +117,32 @@ fn main() -> Result<()> {
     };
     match cli.action {
         Command::Init {
+            library,
             root,
             project,
             share,
             sources,
             dry_run,
         } => {
-            let cfg = memorybridge::setup::prepare(project, &root, share, sources)?;
-            cfg.validate(&home)?;
+            let root = match root {
+                Some(path) => path,
+                None if library => config::default_home()?
+                    .parent()
+                    .context("home unavailable")?
+                    .to_owned(),
+                None => PathBuf::from("."),
+            };
+            let cfg = if library {
+                memorybridge::setup::library(project, &root, share, sources)?
+            } else {
+                memorybridge::setup::prepare(project, &root, share, sources)?
+            };
+            let mut expanded = cfg.clone();
+            expanded.expand(&home)?;
             if dry_run {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&memorybridge::setup::preview(&cfg))?
+                    serde_json::to_string_pretty(&memorybridge::setup::preview(&expanded))?
                 );
             } else {
                 println!("{}", config::init(&home, &cfg)?.display());
@@ -183,6 +202,12 @@ fn main() -> Result<()> {
                     .context("unknown project")
             };
             match cmd {
+                Command::Preview => {
+                    let mut req: memorybridge::recall::Request =
+                        serde_json::from_reader(io::stdin().lock().take(256 * 1024))?;
+                    req.action = memorybridge::recall::Action::Preview;
+                    println!("{}", serde_json::to_string(&store.recall(&cfg, &req)?)?);
+                }
                 Command::Sync => {
                     let report = store.sync(&cfg)?;
                     println!("{}", serde_json::to_string(&report)?);

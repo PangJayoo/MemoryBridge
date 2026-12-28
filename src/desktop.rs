@@ -33,7 +33,7 @@ fn binding(home: &Path) -> Result<Binding> {
     ensure!(m.is_file() && m.len() < 8192, "invalid desktop binding");
     let b: Binding = serde_json::from_slice(&fs::read(path)?)?;
     ensure!(
-        b.version == 1 && b.enabled && b.root.is_absolute(),
+        matches!(b.version, 1 | 2) && b.enabled && b.root.is_absolute(),
         "inactive"
     );
     Ok(b)
@@ -47,13 +47,19 @@ fn admitted(home: &Path, cwd: &Path, agent: Agent) -> Result<()> {
         cwd.is_dir() && cwd.starts_with(&b.root),
         "different workspace"
     );
-    for dir in cwd.ancestors().take_while(|dir| *dir != b.root) {
+    for dir in cwd
+        .ancestors()
+        .take_while(|dir| b.version == 1 && *dir != b.root)
+    {
         ensure!(!dir.join(".git").try_exists()?, "nested checkout");
     }
     let cfg = Config::read_policy(home)?;
     let project = cfg.resolve(&cwd, agent)?;
     ensure!(
-        project.id == b.project && project.root == b.root && cfg.projects.len() == 1,
+        project.id == b.project
+            && project.root == b.root
+            && cfg.projects.len() == 1
+            && (b.version == 2) == project.library.is_some(),
         "unbound workspace"
     );
     Ok(())

@@ -26,7 +26,8 @@ impl Store {
                 .query_map([&k],|r|Ok(json!({"agent":r.get::<_,String>(0)?,"reason":r.get::<_,String>(1)?,
                 "requests":r.get::<_,i64>(2)?,"output_tokens":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
             projects.push(json!({
-                "id":p.id,"sources":sources,"targets":p.targets,
+                "id":p.id,"sources":sources,"targets":p.targets, "library":p.library.is_some(),
+                "lexicon":crate::lexicon::inventory(&self.db,&k)?,
                 "live_facts":count("SELECT count(DISTINCT fact) FROM live WHERE project=?")?,
                 "origins":count("SELECT count(*) FROM live WHERE project=?")?,
                 "suspect":count("SELECT count(*) FROM origins WHERE active AND role='suspect' AND project=?")?,
@@ -82,9 +83,18 @@ impl Store {
                 [oid],
             )?;
             tx.execute(
-                "INSERT INTO words(rowid,body,labels) VALUES(?,?,'')",
-                params![oid, lexical(&body)],
+                "INSERT INTO words(rowid,body,labels) VALUES(?,?,?)",
+                params![
+                    oid,
+                    lexical(&body),
+                    crate::library::labels(
+                        "",
+                        &tx.query_row("SELECT scope FROM provenance WHERE origin=?", [oid], |r| r
+                            .get::<_, String>(0))?
+                    )
+                ],
             )?;
+            crate::lexicon::derive(&tx, *oid, &body)?;
         }
         ensure!(
             tx.query_row(
