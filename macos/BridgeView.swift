@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-private let ocean = Color(red: 0.045, green: 0.52, blue: 0.49)
-private let violet = Color(red: 0.38, green: 0.39, blue: 0.81)
+let ocean = Color(red: 0.045, green: 0.52, blue: 0.49)
+let violet = Color(red: 0.38, green: 0.39, blue: 0.81)
 private let fg = Color(nsColor: .labelColor)
 private let dim = Color(nsColor: .secondaryLabelColor)
 
@@ -208,7 +208,7 @@ struct BridgeView: View {
       }
     }.disabled(model.state?.active != true)
   }
-  var body: some View {
+  var dashboard: some View {
     VStack(alignment: .leading, spacing: 14) {
       HStack(spacing: 12) {
         Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 55, height: 55)
@@ -224,6 +224,17 @@ struct BridgeView: View {
           }.font(.system(size: 12, weight: .medium))
         }
         Spacer()
+        if model.config.canUpdate {
+          Button { model.openUpdates() } label: {
+            HStack(spacing: 5) {
+              if let badge = model.updateBadge {
+                Text(badge).font(.system(size: 11, weight: .medium))
+                  .foregroundStyle(model.updatePhase == "rolled_back" ? Color.orange : ocean)
+              }
+              Image(systemName: "gearshape").frame(width: 26, height: 26)
+            }
+          }.buttonStyle(.plain).help("软件更新与设置").accessibilityLabel("软件更新与设置")
+        }
         if model.busy {
           ProgressView().controlSize(.small)
         } else {
@@ -231,24 +242,25 @@ struct BridgeView: View {
             Image(systemName: "arrow.clockwise").frame(width: 26, height: 26)
           }
           .buttonStyle(.plain).help("刷新状态").keyboardShortcut("r")
+            .disabled(model.installingUpdate)
         }
         if let s = model.state, s.offline != true {
           if s.managed {
             Button(action: { model.run(s.enabled ? "pause" : "resume") }) {
               Label(
                 s.enabled ? "暂停共享" : "恢复共享", systemImage: s.enabled ? "pause.fill" : "play.fill")
-            }.controlSize(.large).disabled(model.busy || (!s.bound && !s.enabled))
+            }.controlSize(.large).disabled(model.busy || model.installingUpdate || (!s.bound && !s.enabled))
           } else {
             Button("接入桌面版") { installing = true }.buttonStyle(.borderedProminent).controlSize(
               .large
-            ).disabled(model.busy)
+            ).disabled(model.busy || model.installingUpdate)
           }
         }
       }
       if let s = model.state {
         section(s)
         advice(s)
-        preview
+        preview.disabled(model.installingUpdate)
       } else {
         Spacer()
       }
@@ -259,9 +271,18 @@ struct BridgeView: View {
         Spacer()
         if model.state?.managed == true {
           Button("解除接入") { removing = true }.buttonStyle(.plain).foregroundStyle(.secondary)
-            .disabled(model.busy)
+            .disabled(model.busy || model.installingUpdate)
         }
       }.font(.system(size: 12)).padding(.horizontal, 2)
+    }
+  }
+  var body: some View {
+    Group {
+      if model.showUpdates && model.config.canUpdate {
+        UpdateView(model: model)
+      } else {
+        dashboard
+      }
     }
     .padding(.horizontal, 24).padding(.top, 17).padding(.bottom, 20)
     .frame(minWidth: 638, idealWidth: 660, minHeight: 550, idealHeight: 586)

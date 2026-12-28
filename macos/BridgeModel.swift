@@ -1,36 +1,81 @@
 import AppKit
 import SwiftUI
 
-struct Settings: Decodable {
+struct Settings {
   let root: String
   let home: String
   let title: String
   let samples: [String: String]
   let spaces: [String]?
   let offline: Bool?
+  let support: URL?
+  var canUpdate: Bool { support != nil && offline != true }
+  private struct Document: Decodable {
+    let root: String?
+    let home: String
+    let title: String?
+    let samples: [String: String]?
+    let spaces: [String]?
+    let offline: Bool?
+  }
 
   static func read() throws -> Self {
-    guard let file = Bundle.main.url(forResource: "Bridge", withExtension: "json") else {
-      throw Issue("未找到接入设置")
+    let fm = FileManager.default
+    let runtime = Bundle.main.resourceURL?.appendingPathComponent("runtime", isDirectory: true)
+    let file: URL
+    let support: URL?
+    if let runtime, fm.fileExists(atPath: runtime.appendingPathComponent("scripts/update.py").path) {
+      let selfTest = ["--smoke", "--capture"].contains(CommandLine.arguments.dropFirst().first ?? "")
+      let dir: URL
+      if selfTest, let path = ProcessInfo.processInfo.environment["MEMORYBRIDGE_SUPPORT"],
+        path.hasPrefix("/") {
+        dir = URL(fileURLWithPath: path, isDirectory: true)
+      } else {
+        dir = fm.homeDirectoryForCurrentUser
+          .appendingPathComponent("Library/Application Support/MemoryBridge", isDirectory: true)
+      }
+      file = dir.appendingPathComponent("Bridge.json")
+      support = dir
+    } else {
+      guard let legacy = Bundle.main.url(forResource: "Bridge", withExtension: "json") else {
+        throw Issue("未找到接入设置")
+      }
+      file = legacy
+      support = nil
     }
-    return try JSONDecoder().decode(Self.self, from: Data(contentsOf: file))
+    let doc = try JSONDecoder().decode(Document.self, from: Data(contentsOf: file))
+    guard let root = support != nil ? runtime?.path : doc.root,
+      root.hasPrefix("/"), doc.home.hasPrefix("/") else { throw Issue("接入路径无效") }
+    return Self(root: root, home: doc.home, title: doc.title ?? "本机共享库",
+      samples: doc.samples ?? [:], spaces: doc.spaces, offline: doc.offline, support: support)
   }
 
   func request(
     _ action: String, _ agent: String = "codex", _ text: String = "", _ workspace: String? = nil
   ) throws -> Data {
     if offline == true && !["preview", "status"].contains(action) { throw Issue("当前为离线预览。") }
+    var arguments = ["--home", home, action]
+    if action == "preview" { arguments += ["--agent", agent] }
+    if offline == true { arguments.append("--offline") }
+    if action == "preview", let path = workspace ?? spaces?.first, !path.isEmpty {
+      arguments += ["--cwd", path]
+    }
+    return try invoke("desktop.py", arguments, payload: action == "preview" ? Data(text.utf8) : nil)
+  }
+
+  func update(_ action: String, preferences: UpdatePreferences? = nil) throws -> UpdateStatus {
+    guard canUpdate, let support else { throw Issue("当前版本未启用在线更新。") }
+    let data = try invoke("update.py", ["--support", support.path, action],
+      payload: try preferences.map { try JSONEncoder().encode($0) })
+    return try JSONDecoder().decode(UpdateStatus.self, from: data)
+  }
+
+  private func invoke(_ script: String, _ arguments: [String], payload: Data?) throws -> Data {
     let task = Process()
     let output = Pipe()
     let input = Pipe()
     task.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-    task.arguments =
-      ["-IB", root + "/scripts/desktop.py", "--home", home, action]
-      + (action == "preview" ? ["--agent", agent] : [])
-    if offline == true { task.arguments?.append("--offline") }
-    if action == "preview", let path = workspace ?? spaces?.first, !path.isEmpty {
-      task.arguments?.append(contentsOf: ["--cwd", path])
-    }
+    task.arguments = ["-IB", root + "/scripts/" + script] + arguments
     task.currentDirectoryURL = URL(fileURLWithPath: root)
     task.environment = [
       "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
@@ -41,16 +86,17 @@ struct Settings: Decodable {
     task.standardOutput = output
     task.standardError = FileHandle.nullDevice
     try task.run()
-    if !text.isEmpty && action == "preview" {
-      try? input.fileHandleForWriting.write(contentsOf: Data(text.utf8))
-    }
+    if let payload { try? input.fileHandleForWriting.write(contentsOf: payload) }
     try? input.fileHandleForWriting.close()
     let data = output.fileHandleForReading.readDataToEndOfFile()
     task.waitUntilExit()
     guard task.terminationStatus == 0 else {
+      if script == "update.py", let result = try? JSONDecoder().decode(UpdateStatus.self, from: data),
+        result.phase == "error" || result.phase == "rolled_back" { return data }
       if let message = try? JSONDecoder().decode([String: String].self, from: data)["error"] {
         throw Issue(message)
       }
+      if script == "update.py" { throw Issue("无法完成更新操作，请稍后重试。") }
       throw Issue("无法读取接入配置，请确认 MemoryBridge 文件夹仍在原处。")
     }
     return data
@@ -129,12 +175,20 @@ struct Preview: Decodable {
   @Published var busy = false
   @Published var failure: String?
   @Published var notice = ""
+  @Published var showUpdates = false
+  @Published var updateStatus: UpdateStatus?
+  @Published var updateAction: String?
+  @Published var updateError: String?
+  var updateRevision = 0
+  var readingUpdate = false
+  let panelVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+  let panelURL = Bundle.main.bundleURL
   init(_ config: Settings) {
     self.config = config
     workspace = config.spaces?.first ?? ""
   }
   func run(_ command: String = "status") {
-    guard !busy else { return }
+    guard !busy, !installingUpdate else { return }
     busy = true
     failure = nil
     let c = config

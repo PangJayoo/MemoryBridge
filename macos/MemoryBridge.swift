@@ -69,6 +69,10 @@ func iconPNG(_ side: Int) -> Data {
         let j = JSONDecoder()
         let snap = try j.decode(Snapshot.self, from: settings.request("status"))
         model.state = snap
+        if settings.canUpdate {
+          model.updateStatus = try settings.update("status")
+          model.showUpdates = args.contains("--updates")
+        }
         if args.contains("--dark") { window.appearance = NSAppearance(named: .darkAqua) }
         if args.contains("--light") { window.appearance = NSAppearance(named: .aqua) }
         if args.contains("--example") && snap.active {
@@ -93,6 +97,16 @@ func iconPNG(_ side: Int) -> Data {
       window.makeKeyAndOrderFront(nil)
       app.activate(ignoringOtherApps: true)
       model.run()
+      if settings.canUpdate {
+        model.refreshUpdate(startup: true)
+        Task { [weak model] in
+          while !Task.isCancelled, let model {
+            do { try await Task.sleep(nanoseconds: model.showUpdates ? 6_000_000_000 : 45_000_000_000) }
+            catch { return }
+            if NSApp.isActive { model.refreshUpdate() }
+          }
+        }
+      }
     } catch {
       if capture {
         print(error.localizedDescription)
@@ -104,14 +118,25 @@ func iconPNG(_ side: Int) -> Data {
   }
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
   func applicationDidBecomeActive(_ notification: Notification) {
-    if model?.state != nil && !CommandLine.arguments.contains("--capture") { model.run() }
+    if model?.state != nil && !CommandLine.arguments.contains("--capture") {
+      model.run()
+      model.refreshUpdate()
+    }
   }
+  @objc private func openUpdates(_ sender: Any?) { model.openUpdates() }
+  @objc private func checkUpdates(_ sender: Any?) { model.openUpdates(check: true) }
   private func configureMenu() {
     let menu = NSMenu()
     let app = NSMenu(title: "MemoryBridge")
     app.addItem(
       withTitle: "关于 MemoryBridge",
       action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+    if model.config.canUpdate {
+      app.addItem(withTitle: "检查更新…", action: #selector(checkUpdates(_:)), keyEquivalent: "")
+        .target = self
+      app.addItem(withTitle: "更新设置…", action: #selector(openUpdates(_:)), keyEquivalent: ",")
+        .target = self
+    }
     app.addItem(.separator())
     app.addItem(
       withTitle: "关闭控制面板", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")

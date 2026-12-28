@@ -44,3 +44,13 @@
 !/src/setup.rs
 !/src/store.rs
 !/src/text.rs
+!/src/desktop/
+!/tools/
+!/macos/UpdateModel.swift
+!/macos/UpdateView.swift
+!/scripts/build_bundle.py
+!/scripts/migrate_macos.py
+!/scripts/release.py
+!/scripts/update.py
+!/src/desktop/packaged.rs
+!/tools/UpdateVerifier.swift

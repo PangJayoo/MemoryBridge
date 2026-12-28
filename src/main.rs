@@ -115,6 +115,8 @@ fn main() -> Result<()> {
         Some(path) => path,
         None => config::default_home()?,
     };
+    #[cfg(target_os = "macos")]
+    let home = memorybridge::desktop::packaged::legacy_home(home);
     match cli.action {
         Command::Init {
             library,

@@ -1,10 +1,44 @@
-# MemoryBridge 0.3.0
+# MemoryBridge 0.4.0
 
 多个 Agent 可以共用一个本地检索索引。DSH、Codex、OpenClaw 和 Hermes 继续维护各自的原生记忆。宿主保存或修订记忆后，运行中的服务自动更新索引、词表和来源记录。只有当其他宿主提问并且有足够依据时，才补充相关原文。
 
 - 本地 SQLite FTS5。无需额外模型、向量服务、网络检索或每项目自建词典。
 - 按当前目录和问题找候选。当前项目优先，通用偏好按相关性使用。明确点名其他项目，或有完整技术标识等强证据时，才考虑其他项目的资料并加上来源提示。
 - 只读原生来源。共享状态、投递记录、索引和可选词典保存在独立目录。
+
+## macOS 桌面更新
+
+[下载 0.4.0](https://github.com/PangJayoo/MemoryBridge/releases/tag/v0.4.0) · Apple Silicon · macOS 14 或更高版本 · 需要系统 Python 3 和 Xcode 命令行工具。
+
+已迁移的桌面版只需要一个 App。打开应用菜单中的“检查更新…”或齿轮图标。默认每天检查并下载正式版本，安装前由用户确认。可以开启“空闲时自动安装”，当两个宿主均至少 5 分钟没有共享请求时，在下一次调度尝试安装。日常使用 DSH 和 Codex 时可以关闭面板。
+
+| 场景 | 操作 |
+|---|---|
+| 已接入的 0.4.x | 用面板检查更新。相同或更低版本会跳过安装 |
+| 使用固定入口的 0.3.x | 按下方说明进行一次迁移，再从面板更新 |
+| 首次安装或使用独立的源码目录 | 从下方离线预览和桌面接入开始。Release 中的 App 是更新包，需已有本机共享库与面板设置 |
+
+更新清单和程序包分别使用 Ed25519 签名。客户端只从固定仓库获取清单、签名和指定版本的程序包，不随更新请求发送记忆、词表、配置或问题。安装前校验签名、散列、应用标识和版本。共享库位于用户的 Application Support 目录。切换前生成独立的 SQLite 快照，切换后核对来源、有效记录、会话预算与去重回执。自检失败会恢复旧版，故障版本暂停自动重试。更新意外中断后，面板或下次桌面提问可以触发恢复。切换期间宿主仍可使用原生记忆。
+
+### 已接入的 0.3.x 首次迁移
+
+迁移工具适用于安装在 `~/Applications/MemoryBridge.app` 的旧版正式面板。原程序目录须位于当前用户主目录下，包含 `bin/memorybridge`、适配器、两份桌面脚本及原共享库子目录。需启用 DSH、Codex，所有来源健康，应用与数据位于同一磁盘。请保留旧程序目录及原来的命令路径。独立源码构建、外置状态目录及离线预览版请先保留原有入口和数据，勿直接覆盖安装。
+
+从受信任的 0.4.0 源码构建验签器，下载本页 Release 的 ZIP、`update.json` 和 `update.json.sig` 到同一目录。确认已独立核实发布公钥，并将其 Base64 值设为 `MB_PUBLIC_KEY`，把下载目录设为 `MB_RELEASE_DIR`。在独立的 0.4.0 源码目录执行以下命令。
+
+```sh
+mkdir -p target
+xcrun swiftc tools/UpdateVerifier.swift -o target/UpdateVerifier
+/usr/bin/python3 -IB scripts/migrate_macos.py \
+  --release "${MB_RELEASE_DIR:?}" --public-key "${MB_PUBLIC_KEY:?}" \
+  --verifier "$PWD/target/UpdateVerifier"
+```
+
+迁移成功后，旧入口将连接到 App 内的运行程序和外置共享库。个人设置、索引、备份均保存在本机。备份包含私人内容，请妥善保管。
+
+### 发布者
+
+用 `scripts/build_bundle.py` 构建仅包含通用程序的 App。使用本地的 Sparkle `sign_update` 和 `scripts/release.py` 在本机签名、复验。发布只需 ZIP、清单和清单签名三个文件。保留同一发布公钥，私钥应独立保存。当前程序包使用本机 ad hoc 代码签名，未做 Apple Developer ID 签名与公证。首次在其他 Mac 上打开时须遵循系统安全提示。
 
 ## 先离线预览
 
@@ -64,7 +98,7 @@ python3 -IB scripts/desktop.py --home "$home" install
 python3 -IB scripts/desktop.py --home "$home" status
 ```
 
-如需 macOS 面板，安装后在同一源码目录构建。运行时请保留源码目录、编译好的程序和状态目录。重复使用 `--workspace` 可以添加预览快捷入口，面板也能选择其他目录。这些选项只影响预览。
+如需源码模式的 macOS 面板，安装后在同一源码目录构建。此模式的本机面板依赖源码路径，不带在线更新。运行时请保留源码目录、编译好的程序和状态目录。重复使用 `--workspace` 可以添加预览快捷入口，面板也能选择其他目录。这些选项只影响预览。
 
 ```sh
 mkdir -p "$HOME/Applications"

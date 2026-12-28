@@ -26,6 +26,15 @@ def hook_flags(exe, home):
     if persistent.is_file() and not persistent.is_symlink():
         resident = json.loads(persistent.read_text()).get("hooks", {})
     expected = shlex.join([str(exe), "--home", str(home), "desktop-hook", "codex"])
+    if home == Path.home() / "Library/Application Support/MemoryBridge/state":
+        meta = home.parent / "Bridge.json"
+        if meta.is_file() and not meta.is_symlink():
+            settings = json.loads(meta.read_text())
+            if settings.get("legacyRoot"):
+                old = Path(settings["legacyRoot"]) / "bin/memorybridge"
+                prior = Path(settings["legacyHome"])
+                if old.resolve() == exe and prior.resolve() == home:
+                    expected = shlex.join([str(old), "--home", str(prior), "desktop-hook", "codex"])
     native = json.loads(
         subprocess.check_output(
             [str(exe), "--home", str(home), "codex-hooks"], text=True
@@ -141,7 +150,7 @@ def main():
     p.add_argument("args", nargs=argparse.REMAINDER)
     opt = p.parse_args()
     if (
-        opt.home.is_symlink()
+        (opt.home.is_symlink() and opt.home.resolve() != Path.home() / "Library/Application Support/MemoryBridge/state")
         or not opt.home.is_dir()
         or opt.home.stat().st_mode & 0o077
     ):

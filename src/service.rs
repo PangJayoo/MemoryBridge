@@ -334,6 +334,8 @@ impl Monitor {
 }
 pub fn serve(home: &Path) -> Result<()> {
     private_dir(home)?;
+    #[cfg(target_os = "macos")]
+    let update_home = home.to_owned();
     let home = home.canonicalize()?;
     let lock = private_file(&home.join("server.lock"))?;
     lock.try_lock().context("service already running")?;
@@ -371,6 +373,8 @@ pub fn serve(home: &Path) -> Result<()> {
             monitor.run(owner, cfg, worker);
         })?;
     eprintln!("memorybridge: ready, {}", serde_json::to_string(&start)?);
+    #[cfg(target_os = "macos")]
+    crate::desktop::packaged::schedule(update_home);
     for conn in listener.incoming() {
         let mut conn = match conn.and_then(Channel::new) {
             Ok(c) => c,

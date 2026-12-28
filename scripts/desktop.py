@@ -122,14 +122,30 @@ class Desktop:
         self.mode = self.home / "desktop.json"
         self.record = self.home / "desktop-files.json"
         self.mb = [str(EXE), "--home", str(self.home)]
-        self.command = shlex.join([*self.mb, "desktop-hook", "codex"])
+        self.adapter = ADAPTER
+        hook_exe, hook_home = EXE, self.home
+        if self.home == personal / "Library/Application Support/MemoryBridge/state":
+            settings = json.loads(raw(self.home.parent / "Bridge.json") or b"{}")
+            if settings.get("legacyRoot"):
+                legacy = Path(settings["legacyRoot"])
+                hook_home = Path(settings["legacyHome"])
+                hook_exe = legacy / "bin/memorybridge"
+                self.adapter = legacy / "adapters/dsh.mjs"
+                if (
+                    not legacy.is_absolute() or legacy.resolve() != legacy
+                    or hook_home.resolve(strict=True) != self.home
+                    or hook_exe.resolve(strict=True) != EXE.resolve(strict=True)
+                    or self.adapter.resolve(strict=True) != ADAPTER.resolve(strict=True)
+                ):
+                    raise ValueError("请检查原有的桌面接入路径")
+        self.command = shlex.join([str(hook_exe), "--home", str(hook_home), "desktop-hook", "codex"])
         self.rule = {
             "hooks": [{"type": "command", "command": self.command, "timeout": 3}]
         }
         self.options = {
             "root": str(self.root),
-            "home": str(self.home),
-            "executable": str(EXE),
+            "home": str(hook_home),
+            "executable": str(hook_exe),
             "desktop": True,
         }
 
@@ -165,7 +181,7 @@ const options = """
 export async function apply(ctx) {
   try {
     const adapter = await import("""
-            + json.dumps(ADAPTER.as_uri())
+            + json.dumps(self.adapter.as_uri())
             + """);
     adapter.attach(ctx, options);
     const target = join(options.home, "desktop-dsh.loaded");

@@ -19,6 +19,9 @@ use std::{
 
 const START_LIMIT: Duration = Duration::from_millis(1350);
 
+#[cfg(target_os = "macos")]
+pub mod packaged;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Binding {
@@ -161,6 +164,10 @@ fn process(home: &Path, agent: Agent, input: impl Read) -> Result<Value> {
     ensure!(bytes.len() < 256 * 1024, "request too large");
     let v: Value = serde_json::from_slice(&bytes)?;
     let cwd = Path::new(v.get("cwd").and_then(Value::as_str).unwrap_or_default());
+    #[cfg(target_os = "macos")]
+    if packaged::recovering(home) {
+        return Ok(json!({}));
+    }
     admitted(home, cwd, agent)?;
     let mut request = hooks::decode(agent, &v)?;
     let meter = if agent == Agent::Dsh {
